@@ -3,6 +3,7 @@ pub mod branding;
 pub mod certs;
 pub mod cli;
 pub mod config;
+pub mod edge;
 pub mod gui;
 pub mod hosts;
 mod hosts_store;

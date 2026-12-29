@@ -79,6 +79,18 @@
 - 配置项集中在单个 `linuxdo-accelerator.toml`
 - 首次运行不再因配置文件缺失而静默崩溃；启动失败会弹出错误框并写入 `operations.log`
 - 端口被占用时会提示占用端口的进程名与 PID
+- 多线路边缘优选：从 DoH、系统 DNS 厂商域名、Cloudflare 网段和自定义节点收集候选，经 ECH 与 `/cdn-cgi/trace` 验证后固定同一出口
+
+## 多线路边缘优选
+
+默认开启 `edge_pool = true`。加速启动后，程序在后台做一轮本地优选，不阻塞首次监听：
+
+1. **收集候选**：当前域名的 DoH 结果、`www.visa.com.*` / `openai.com` 等托管在 Cloudflare 的厂商域名（系统 DNS）、Cloudflare 公布网段抽样，以及 `edge_candidates` 中的自定义 IP / 域名。
+2. **验证**：对候选并发发起带 ECH 的 TLS 握手，内层 SNI 为目标站，请求 `/cdn-cgi/trace`，只有响应里 `h=linux.do` 的节点才算通过。只看 TCP 能连上是不够的。
+3. **固定出口**：最快节点会成为赢家，`linux.do`、`*.linux.do`、`idcflare.com` 等被接管域名共用它，并且只回退到同一地址族的地址。这样 Cloudflare 看到的出口 IP 不会在请求之间悄悄变化，减少验证循环和掉登录。
+4. **失败切换**：赢家在 60 秒内连续失败 2 次会解除固定，后台重新优选；优选失败或没有可用节点时，自动回退到当前域名 DoH 返回的地址。
+
+`edge_node` 仍然是严格固定单个地址；`edge_candidates` 只作为候选池，程序会选其中能通过验证且最快的节点。把 `edge_pool` 设为 `false` 可以完全退回原来的 DoH 解析路径。自定义节点只保存在本机配置，不会上传；优选过程不会发送 Cookie、令牌或页面内容。
 
 ## GUI
 
@@ -212,6 +224,10 @@ ca_common_name = "Linux.do Accelerator Root CA"
 server_common_name = "linux.do"
 # 关闭窗口时的行为："tray"（默认，缩到托盘，后台继续加速）或 "exit"（直接退出）
 close_behavior = "tray"
+# 多线路边缘优选；设为 false 则只用当前域名 DoH 返回的地址
+edge_pool = true
+# 额外候选边缘，元素可以是 IP 或域名
+edge_candidates = []
 ```
 
 当前项目把以下内容统一放在同一个配置文件中：
@@ -221,6 +237,9 @@ close_behavior = "tray"
 - 证书 SAN 域名列表
 - 监听地址和端口
 - 关窗行为（缩到托盘 / 直接退出）
+- 多线路边缘优选与自定义候选节点
+
+`upstream` 的协议和端口用于决定如何连接上游；`Host`、SNI 和 ECH 内层名称始终跟随浏览器请求的域名。修改 `upstream` 的主机名或路径不会把请求改写到另一个站点，这避免本地接管后出现证书域名与目标站点不一致。
 
 默认监听地址和 hosts 回环地址使用 `127.211.73.84`，而不是 `127.0.0.1`，这样可以尽量减少与其他只占用 `127.0.0.1` 的本地代理/抓包/加速软件冲突。
 
@@ -314,6 +333,10 @@ cargo packager --release
 ### 端口 80/443 被占用
 
 启动失败时日志会写明占用端口的进程（例如 `端口 80 被 xxx.exe（PID 1234）占用`）。常见占用者：IIS / World Wide Web Publishing 服务、其他本地代理/加速器、旧的本程序进程。停止占用方后重试，或修改配置中的 `http_port` / `https_port`。
+
+### 当前走的是哪条线路？
+
+GUI 的「详情与设置」会显示自动优选出的当前边缘 IP、地址族、来源和握手耗时。想固定到某个实测可用的地址，可以把 `edge_node` 设为该 IP 或域名；想给自动优选增加候选，使用 `edge_candidates = ["104.16.x.x", "edge.example.com"]`。自定义候选必须是 Cloudflare 网段内的地址。
 
 ### 我用的 DoH 返回 400 / 不支持 ECH
 

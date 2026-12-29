@@ -152,7 +152,7 @@ fn configure_windows_task_settings() -> Result<()> {
            -AllowStartIfOnBatteries \
            -DontStopIfGoingOnBatteries \
            -StartWhenAvailable \
-           -ExecutionTimeLimit (New-TimeSpan -Hours 72); \
+           -ExecutionTimeLimit ([TimeSpan]::Zero); \
          Set-ScheduledTask -TaskName {task_name} -Settings $settings | Out-Null"
     );
 

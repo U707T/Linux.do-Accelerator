@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 
 use crate::config::AppConfig;
 use crate::hosts_store::{
-    ensure_hosts_backup, restore_hosts_from_backup, validate_hosts_backup, write_hosts_content,
+    clear_hosts_backup, ensure_hosts_backup, restore_hosts_from_backup, validate_hosts_backup,
+    write_hosts_content,
 };
 use crate::paths::AppPaths;
 
@@ -86,6 +87,9 @@ pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
 
         // 完整恢复会覆盖当前 hosts，因此使用首次备份作为明确回滚点。
         restore_hosts_from_backup(paths, &path, &original)?;
+        // 恢复成功后旧的基线已经没有意义。继续保留它会让下一次会话沿用
+        // 很久以前的 hosts 快照，覆盖用户在两次会话之间新增的其他条目。
+        clear_hosts_backup(paths)?;
         Ok(())
     }
 }

@@ -280,6 +280,7 @@ pub fn run_tray_shell(config_path: PathBuf, _ready_file: Option<PathBuf>) -> Res
 struct AcceleratorApp {
     config_path: PathBuf,
     config: AppConfig,
+    edge_runtime: Option<state::EdgeRuntimeState>,
     edge_node_input: String,
     owns_ui_lease: bool,
     ui_lease_stop: Option<Arc<AtomicBool>>,
@@ -346,6 +347,9 @@ impl AcceleratorApp {
         let edge_node_input = config.edge_node_override().unwrap_or_default().to_string();
         let config_modified_at = file_modified_at(&config_path);
         let status = service::status(Some(config_path.clone())).unwrap_or_default();
+        let edge_runtime = service::resolve_paths(Some(config_path.clone()))
+            .ok()
+            .and_then(|paths| state::read_edge_state(&paths).ok().flatten());
         let owns_ui_lease = service::resolve_paths(Some(config_path.clone()))
             .ok()
             .and_then(|paths| state::read_ui_lease(&paths).ok().flatten())
@@ -371,6 +375,7 @@ impl AcceleratorApp {
         Self {
             config_path,
             config,
+            edge_runtime,
             edge_node_input,
             owns_ui_lease,
             ui_lease_stop,
@@ -404,6 +409,11 @@ impl AcceleratorApp {
     fn refresh_status(&mut self) {
         if let Ok(status) = service::status(Some(self.config_path.clone())) {
             self.status = self.apply_optimistic_state(status);
+        }
+        if let Ok(paths) = service::resolve_paths(Some(self.config_path.clone())) {
+            if let Ok(edge) = state::read_edge_state(&paths) {
+                self.edge_runtime = edge;
+            }
         }
         let current_log_modified_at = runtime_log_file_modified_at(&self.config_path);
         if current_log_modified_at != self.runtime_log_modified_at {
@@ -612,8 +622,18 @@ impl AcceleratorApp {
         }
     }
 
-    fn edge_node_label(&self) -> &str {
-        self.config.edge_node_override().unwrap_or("自动")
+    fn edge_node_label(&self) -> String {
+        if let Some(edge) = self.config.edge_node_override() {
+            return format!("固定：{edge}");
+        }
+        if let Some(edge) = &self.edge_runtime {
+            let prefix = if self.status.running { "当前" } else { "最近" };
+            return format!(
+                "自动（{prefix} {}，{}，{}，{}ms）",
+                edge.ip, edge.family, edge.source, edge.latency_ms
+            );
+        }
+        "自动（尚未优选）".to_string()
     }
 
     fn save_current_config(&mut self) -> Result<()> {
@@ -1378,7 +1398,7 @@ impl AcceleratorApp {
             detail_value_row(ui, "HTTP 监听", &self.http_listen_address());
             detail_value_row(ui, "HTTPS 监听", &self.https_listen_address());
             detail_value_row(ui, "解析优先", self.ip_preference_label());
-            detail_value_row(ui, "边缘节点", self.edge_node_label());
+            detail_value_row(ui, "边缘节点", &self.edge_node_label());
             detail_value_row(ui, "上游", &self.config.upstream);
             detail_value_row(
                 ui,
@@ -1448,7 +1468,7 @@ impl AcceleratorApp {
             );
             ui.add_space(6.0);
             detail_value_row(ui, "主配置", &self.config_path.display().to_string());
-            detail_value_row(ui, "当前边缘", self.edge_node_label());
+            detail_value_row(ui, "当前边缘", &self.edge_node_label());
             ui.add_space(6.0);
             ui.label(
                 RichText::new("边缘节点")

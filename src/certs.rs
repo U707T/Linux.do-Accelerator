@@ -23,6 +23,8 @@ pub struct CertificateBundle {
 
 const CA_VALIDITY_DAYS: i64 = 365;
 const SERVER_VALIDITY_DAYS: i64 = 365;
+/// 距离到期不足这么多天就重签，避免用户在使用过程中突然遇到证书过期。
+const RENEW_BEFORE_DAYS: i64 = 30;
 
 pub fn ensure_bundle(config: &AppConfig, root: &Path) -> Result<CertificateBundle> {
     generate_bundle(config, root)
@@ -59,7 +61,9 @@ fn generate_bundle(config: &AppConfig, root: &Path) -> Result<CertificateBundle>
 
     if bundle_all_exist(&bundle) {
         if let Ok(saved_hash) = fs::read_to_string(&domains_hash_path) {
-            if saved_hash.trim() == current_hash {
+            if saved_hash.trim() == current_hash
+                && bundle_is_current(&bundle, config)
+            {
                 return Ok(bundle);
             }
         }
@@ -78,6 +82,46 @@ fn generate_bundle(config: &AppConfig, root: &Path) -> Result<CertificateBundle>
 
 fn bundle_all_exist(bundle: &CertificateBundle) -> bool {
     bundle.ca_cert_path.exists() && bundle.server_cert_path.exists() && bundle.server_key_path.exists()
+}
+
+/// 已存在的证书是否仍然可用：域名哈希之外还要检查 CN 与有效期。
+///
+/// 旧实现只看“三个文件存在 + 域名哈希一致”，因此修改 `ca_common_name` /
+/// `server_common_name` 不会重签，证书一年后过期也会一直复用。
+fn bundle_is_current(bundle: &CertificateBundle, config: &AppConfig) -> bool {
+    let renew_before = time::OffsetDateTime::now_utc().unix_timestamp()
+        + RENEW_BEFORE_DAYS * 24 * 60 * 60;
+    let certificates = [
+        (&bundle.ca_cert_path, config.ca_common_name.as_str()),
+        (&bundle.server_cert_path, config.server_common_name.as_str()),
+    ];
+
+    for (path, expected_common_name) in certificates {
+        let Ok((common_name, not_after)) = certificate_metadata(path) else {
+            return false;
+        };
+        if common_name.as_deref() != Some(expected_common_name) || not_after <= renew_before {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn certificate_metadata(path: &Path) -> Result<(Option<String>, i64)> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("failed to read certificate {}", path.display()))?;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(&bytes)
+        .map_err(|error| anyhow!("failed to parse PEM {}: {error:?}", path.display()))?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
+        .map_err(|error| anyhow!("failed to parse X.509 {}: {error:?}", path.display()))?;
+    let common_name = certificate
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|name| name.as_str().ok())
+        .map(str::to_owned);
+    Ok((common_name, certificate.validity().not_after.timestamp()))
 }
 
 fn domains_hash(domains: &[String]) -> String {
@@ -183,4 +227,30 @@ fn validity_window(valid_days: i64) -> Result<(OffsetDateTime, OffsetDateTime)> 
         .checked_add(Duration::days(valid_days))
         .ok_or_else(|| anyhow!("failed to compute certificate not_after"))?;
     Ok((not_before, not_after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bundle_is_current, ensure_bundle};
+    use crate::config::AppConfig;
+
+    #[test]
+    fn existing_bundle_is_invalidated_by_common_name_change() {
+        let root = std::env::temp_dir().join(format!(
+            "linuxdo-accelerator-cert-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let config = AppConfig::default();
+        let bundle = ensure_bundle(&config, &root).unwrap();
+        assert!(bundle_is_current(&bundle, &config));
+
+        let mut changed = config.clone();
+        changed.server_common_name = "changed.example".to_string();
+        assert!(!bundle_is_current(&bundle, &changed));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

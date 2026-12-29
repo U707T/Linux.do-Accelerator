@@ -8,7 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::config::AppConfig;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_FAILED,
+    CloseHandle, FILETIME, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    WAIT_FAILED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -23,8 +24,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    WaitForSingleObject,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -34,6 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const LINUX_CA_FILE_NAME: &str = "linuxdo-accelerator-root-ca.crt";
+const DEFAULT_CA_COMMON_NAME: &str = "Linux.do Accelerator Root CA";
+const INSTALLED_CA_MARKER_FILE: &str = "linuxdo-accelerator-installed-ca.txt";
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum MacosCaState {
@@ -336,6 +339,86 @@ pub fn is_process_running(pid: u32) -> bool {
     unix_process_is_ours(pid)
 }
 
+/// 当前进程是否就是 PID 对应的原始进程。
+///
+/// Windows 会在进程退出后很快复用 PID。只要 PID 文件里记录了进程创建时间，
+/// 停止/清理前就必须同时核对创建时间，避免误杀复用了该 PID 的无关进程。
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    if cfg!(target_os = "windows") {
+        return windows_process_start_time(pid);
+    }
+    None
+}
+
+/// PID 对应的可执行文件完整路径（仅 Windows 实现）。
+pub fn process_image_path(pid: u32) -> Option<String> {
+    if cfg!(target_os = "windows") {
+        return windows_process_image_path(pid);
+    }
+    None
+}
+
+/// 兼容旧版只写数字 PID 的文件：只能按可执行文件名判断是否为本程序。
+pub fn is_accelerator_process(pid: u32) -> bool {
+    process_image_path(pid)
+        .and_then(|path| {
+            Path::new(&path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.to_ascii_lowercase())
+        })
+        .is_some_and(|name| name.contains("linuxdo-accelerator"))
+}
+
+fn windows_process_start_time(pid: u32) -> Option<u64> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let handle = HandleGuard(handle);
+
+    let mut creation = unsafe { std::mem::zeroed::<FILETIME>() };
+    let mut exit = unsafe { std::mem::zeroed::<FILETIME>() };
+    let mut kernel = unsafe { std::mem::zeroed::<FILETIME>() };
+    let mut user = unsafe { std::mem::zeroed::<FILETIME>() };
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.0,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    Some(
+        ((creation.dwHighDateTime as u64) << 32)
+            | creation.dwLowDateTime as u64,
+    )
+}
+
+fn windows_process_image_path(pid: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let handle = HandleGuard(handle);
+
+    let mut buffer = vec![0u16; 32 * 1024];
+    let mut length = buffer.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length)
+    };
+    if ok == 0 || length == 0 {
+        return None;
+    }
+
+    Some(String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
 
 /// Windows 下 `is_process_running` 在 Windows 分支里已经提前返回，这里只是让
 /// 编译器在非 Unix 目标上也能找到该函数（上游 main 的 Windows 构建曾因此报
@@ -372,34 +455,42 @@ fn is_windows_process_running(pid: u32) -> bool {
 }
 
 pub fn install_ca(ca_cert_path: &Path, common_name: &str) -> Result<()> {
+    let cert_dir = ca_cert_path
+        .parent()
+        .ok_or_else(|| anyhow!("invalid root certificate path {}", ca_cert_path.display()))?;
+
     if !cfg!(target_os = "macos") {
-        let _ = uninstall_ca(common_name);
+        uninstall_ca(common_name, cert_dir)
+            .context("failed to remove the previous root certificate before installing a new one")?;
     }
 
     match std::env::consts::OS {
         "windows" => {
-            let path = ca_cert_path.to_string_lossy();
+            let path = powershell_quote(&ca_cert_path.to_string_lossy());
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'; Import-Certificate -FilePath {path} \
+                 -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null"
+            );
             run_command(
                 "powershell",
                 &[
                     "-NoProfile",
+                    "-NonInteractive",
                     "-Command",
-                    &format!(
-                        "Import-Certificate -FilePath '{}' -CertStoreLocation Cert:\\LocalMachine\\Root",
-                        path
-                    ),
+                    &script,
                 ],
             )?;
         }
         "macos" => {
             match macos_ca_state(ca_cert_path, common_name)? {
                 MacosCaState::Matching => {
+                    write_installed_ca_marker(cert_dir, common_name)?;
                     println!("root certificate already installed: {common_name}");
                     return Ok(());
                 }
                 MacosCaState::Missing => {}
                 MacosCaState::Mismatched => {
-                    let _ = uninstall_ca(common_name);
+                    uninstall_ca(common_name, cert_dir)?;
                 }
             }
             let keychain = macos_install_keychain_path();
@@ -450,6 +541,7 @@ pub fn install_ca(ca_cert_path: &Path, common_name: &str) -> Result<()> {
         }
     }
 
+    write_installed_ca_marker(cert_dir, common_name)?;
     println!("installed root certificate: {common_name}");
     Ok(())
 }
@@ -457,37 +549,30 @@ pub fn install_ca(ca_cert_path: &Path, common_name: &str) -> Result<()> {
 
 
 
-pub fn uninstall_ca(common_name: &str) -> Result<()> {
+pub fn uninstall_ca(common_name: &str, cert_dir: &Path) -> Result<()> {
+    let common_names = installed_ca_common_names(common_name, cert_dir);
     match std::env::consts::OS {
         "windows" => {
-            let _ = run_command(
-                "powershell",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    &format!(
-                        "Get-ChildItem Cert:\\LocalMachine\\Root\\* | Where-Object {{ $_.Subject -like '*{}*' }} | Remove-Item -Force",
-                        common_name
-                    ),
-                ],
-            );
+            remove_windows_ca(&common_names)?;
         }
         "macos" => {
-            let _ = run_command(
-                "security",
-                &[
-                    "delete-certificate",
-                    "-c",
-                    common_name,
-                    "/Library/Keychains/System.keychain",
-                ],
-            );
-            if let Some(login_keychain) = macos_login_keychain_path() {
-                let login_keychain = login_keychain.to_string_lossy().into_owned();
+            for common_name in &common_names {
                 let _ = run_command(
                     "security",
-                    &["delete-certificate", "-c", common_name, &login_keychain],
+                    &[
+                        "delete-certificate",
+                        "-c",
+                        common_name,
+                        "/Library/Keychains/System.keychain",
+                    ],
                 );
+                if let Some(login_keychain) = macos_login_keychain_path() {
+                    let login_keychain = login_keychain.to_string_lossy().into_owned();
+                    let _ = run_command(
+                        "security",
+                        &["delete-certificate", "-c", common_name, &login_keychain],
+                    );
+                }
             }
         }
         "android" => {
@@ -510,7 +595,86 @@ pub fn uninstall_ca(common_name: &str) -> Result<()> {
         }
     }
 
+    clear_installed_ca_marker(cert_dir)?;
     Ok(())
+}
+
+fn remove_windows_ca(common_names: &[String]) -> Result<()> {
+    let subjects = common_names
+        .iter()
+        .map(|common_name| powershell_quote(&format!("CN={common_name}")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $subjects = @({subjects}); \
+         $store = 'Cert:\\LocalMachine\\Root'; \
+         $found = @(Get-ChildItem -Path $store | Where-Object {{ $subjects -contains $_.Subject }}); \
+         if ($found.Count -gt 0) {{ $found | Remove-Item -Force -ErrorAction Stop }}; \
+         $remaining = @(Get-ChildItem -Path $store | Where-Object {{ $subjects -contains $_.Subject }}); \
+         if ($remaining.Count -gt 0) {{ throw 'failed to remove one or more Linux.do Accelerator root certificates' }}"
+    );
+    run_command(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    )
+}
+
+fn installed_ca_common_names(common_name: &str, cert_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(previous) = read_installed_ca_marker(cert_dir) {
+        names.push(previous);
+    }
+    names.push(common_name.to_string());
+    if !common_name.eq_ignore_ascii_case(DEFAULT_CA_COMMON_NAME) {
+        names.push(DEFAULT_CA_COMMON_NAME.to_string());
+    }
+
+    let mut deduplicated: Vec<String> = Vec::new();
+    for name in names {
+        if name.trim().is_empty() {
+            continue;
+        }
+        if !deduplicated
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            deduplicated.push(name);
+        }
+    }
+    deduplicated
+}
+
+fn installed_ca_marker_path(cert_dir: &Path) -> PathBuf {
+    cert_dir.join(INSTALLED_CA_MARKER_FILE)
+}
+
+fn read_installed_ca_marker(cert_dir: &Path) -> Option<String> {
+    fs::read_to_string(installed_ca_marker_path(cert_dir))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn write_installed_ca_marker(cert_dir: &Path, common_name: &str) -> Result<()> {
+    let path = installed_ca_marker_path(cert_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    fs::write(&path, common_name)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    sync_user_ownership(&path)?;
+    Ok(())
+}
+
+fn clear_installed_ca_marker(cert_dir: &Path) -> Result<()> {
+    let path = installed_ca_marker_path(cert_dir);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("failed to remove {}", path.display())),
+    }
 }
 
 
@@ -713,7 +877,22 @@ fn run_powershell_file(script: &str) -> Result<()> {
 }
 
 fn powershell_literal(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "''")
+    powershell_quote(&path.to_string_lossy())
+}
+
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::powershell_quote;
+
+    #[test]
+    fn powershell_quote_escapes_single_quotes() {
+        assert_eq!(powershell_quote("O'Brien"), "'O''Brien'");
+        assert_eq!(powershell_quote(r"C:\Program Files\x"), r"'C:\Program Files\x'");
+    }
 }
 
 

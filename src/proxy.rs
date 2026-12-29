@@ -3,8 +3,9 @@ use std::convert::Infallible;
 use std::fs::File;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -19,7 +20,6 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use reqwest::Client;
-use rustls::SignatureScheme;
 use rustls::client::{EchConfig, EchMode};
 use rustls::crypto::{aws_lc_rs, ring};
 use rustls::pki_types::{EchConfigListBytes, ServerName};
@@ -30,21 +30,24 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::client::danger::ServerCertVerifier;
-use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::certs::CertificateBundle;
 use crate::config::AppConfig;
+use crate::edge::{
+    self, Candidate, CandidateSource, EdgePool, EdgeWinner, ProbeSuccess, VENDOR_DOMAINS,
+};
 use crate::paths::AppPaths;
 use crate::runtime_log;
+use crate::state;
 
 struct AppState {
     config: AppConfig,
     paths: AppPaths,
     doh_client: Client,
     upstream_tls_connector: TlsConnector,
+    upstream_roots: RootCertStore,
     resolve_cache: RwLock<HashMap<ResolveCacheKey, CachedResolvedUpstream>>,
     doh_cache: RwLock<HashMap<DohCacheKey, CachedDohAnswers>>,
     /// 最近失败的 DoH 端点 -> 冷却到期时间。失败的端点短期内跳过，避免每个
@@ -54,6 +57,8 @@ struct AppState {
     doh_inflight: RwLock<HashMap<DohCacheKey, Arc<AsyncMutex<()>>>>,
     preferred_upstream_addr: RwLock<HashMap<ResolveCacheKey, SocketAddr>>,
     upstream_h2_pool: RwLock<HashMap<H2PoolKey, client_http2::SendRequest<Full<Bytes>>>>,
+    edge_pool: EdgePool,
+    edge_refresh_running: AtomicBool,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -66,6 +71,11 @@ struct H2PoolKey {
 struct ResolvedUpstream {
     addrs: Vec<SocketAddr>,
     ech_config: Option<EchConfig>,
+    /// 通过 `dns_hosts` 强制到 IP 或目标是 IP 字面量时，允许不携带 ECH
+    /// 直接做普通 TLS（只对用户显式覆盖解析的场景开放）。
+    allow_plain_sni: bool,
+    /// 是否允许应用全局优选赢家；用户显式指定的地址不参与。
+    edge_eligible: bool,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -142,12 +152,14 @@ pub async fn run_proxy(
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .context("failed to build DoH client")?;
+    let upstream_roots = RootCertStore::from_iter(
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+    );
     let provider = aws_lc_rs::default_provider();
     let mut upstream_tls_config = ClientConfig::builder_with_provider(provider.into())
         .with_safe_default_protocol_versions()
         .context("failed to configure upstream TLS versions")?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+        .with_root_certificates(upstream_roots.clone())
         .with_no_client_auth();
     upstream_tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let state = Arc::new(AppState {
@@ -155,41 +167,63 @@ pub async fn run_proxy(
         paths,
         doh_client,
         upstream_tls_connector: TlsConnector::from(Arc::new(upstream_tls_config)),
+        upstream_roots,
         resolve_cache: RwLock::new(HashMap::new()),
         doh_cache: RwLock::new(HashMap::new()),
         doh_endpoint_cooldown: RwLock::new(HashMap::new()),
         doh_inflight: RwLock::new(HashMap::new()),
         preferred_upstream_addr: RwLock::new(HashMap::new()),
         upstream_h2_pool: RwLock::new(HashMap::new()),
+        edge_pool: EdgePool::new(),
+        edge_refresh_running: AtomicBool::new(false),
     });
     let http_state = state.clone();
     let https_state = state.clone();
 
+    let http_address = format!("{}:{}", state.config.listen_host, state.config.http_port);
+    let http_listener = TcpListener::bind(&http_address)
+        .await
+        .with_context(|| {
+            bind_error_context(
+                "failed to bind HTTP listener",
+                &http_address,
+                state.config.http_port,
+            )
+        })?;
+    let https_address = format!("{}:{}", state.config.listen_host, state.config.https_port);
+    let https_listener = TcpListener::bind(&https_address)
+        .await
+        .with_context(|| {
+            bind_error_context(
+                "failed to bind HTTPS listener",
+                &https_address,
+                state.config.https_port,
+            )
+        })?;
+    let acceptor = build_tls_acceptor(&bundle)?;
+
+    let pid = std::process::id();
+    state::write_pid(&state.paths, pid)?;
+    state::mark_running(&state.paths, pid)?;
+
+    println!("http redirect listening on http://{http_address}");
+    println!("https proxy listening on https://{https_address}");
+
+    spawn_edge_refresh(&state, true);
+
     tokio::try_join!(
-        run_http_redirect(http_state, shutdown_rx.clone()),
-        run_https_proxy(https_state, bundle, shutdown_rx)
+        serve_http_redirect(http_listener, http_state, shutdown_rx.clone()),
+        serve_https_proxy(https_listener, acceptor, https_state, shutdown_rx)
     )?;
 
     Ok(())
 }
 
-async fn run_http_redirect(
+async fn serve_http_redirect(
+    listener: TcpListener,
     state: Arc<AppState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let address = format!("{}:{}", state.config.listen_host, state.config.http_port);
-    let listener = TcpListener::bind(&address)
-        .await
-        .with_context(|| {
-            bind_error_context(
-                "failed to bind HTTP listener",
-                &address,
-                state.config.http_port,
-            )
-        })?;
-
-    println!("http redirect listening on http://{address}");
-
     loop {
         let (stream, _) = tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -218,12 +252,8 @@ async fn run_http_redirect(
     Ok(())
 }
 
-async fn run_https_proxy(
-    state: Arc<AppState>,
-    bundle: CertificateBundle,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let certs = load_certificate_chain(&bundle)?;
+fn build_tls_acceptor(bundle: &CertificateBundle) -> Result<TlsAcceptor> {
+    let certs = load_certificate_chain(bundle)?;
     let key = load_private_key(&bundle.server_key_path)?;
     let provider = ring::default_provider();
 
@@ -235,20 +265,15 @@ async fn run_https_proxy(
         .context("failed to build rustls server config")?;
     tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
-    let address = format!("{}:{}", state.config.listen_host, state.config.https_port);
-    let listener = TcpListener::bind(&address)
-        .await
-        .with_context(|| {
-            bind_error_context(
-                "failed to bind HTTPS listener",
-                &address,
-                state.config.https_port,
-            )
-        })?;
+    Ok(TlsAcceptor::from(Arc::new(tls_config)))
+}
 
-    println!("https proxy listening on https://{address}");
-
+async fn serve_https_proxy(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    state: Arc<AppState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
     loop {
         let (stream, _) = tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -348,7 +373,7 @@ async fn proxy_handler(
 
 async fn forward_request(
     request: Request<Incoming>,
-    state: &AppState,
+    state: &Arc<AppState>,
     request_host: &str,
 ) -> Result<Response<Full<Bytes>>> {
     let upstream_url = reqwest::Url::parse(&state.config.upstream)
@@ -408,7 +433,7 @@ async fn forward_request(
 }
 
 async fn dispatch_upstream_request(
-    state: &AppState,
+    state: &Arc<AppState>,
     upstream_scheme: &str,
     request_host: &str,
     upstream_port: u16,
@@ -417,14 +442,72 @@ async fn dispatch_upstream_request(
     body: Bytes,
     path_and_query: &str,
 ) -> Result<UpstreamResponse> {
-    let upstream = resolve_upstream(state, request_host, upstream_port).await?;
-    let ech_config = upstream
-        .ech_config
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 未提供可用的 ECH 配置"))?;
+    let use_tls = upstream_scheme.eq_ignore_ascii_case("https");
+    let upstream = resolve_upstream(state, request_host, upstream_port, use_tls).await?;
+    if state.config.edge_pool
+        && state.config.edge_override().is_none()
+        && state.edge_pool.winner().is_none()
+    {
+        spawn_edge_refresh(state, false);
+    }
+    let ech_config = upstream.ech_config.clone();
+    if upstream_scheme.eq_ignore_ascii_case("https")
+        && ech_config.is_none()
+        && !upstream.allow_plain_sni
+    {
+        anyhow::bail!(
+            "ECH 强制模式：{request_host} 未提供可用的 ECH 配置；\
+             请先在配置中设置支持 HTTPS RR 的 DoH，或显式用 dns_hosts 覆盖地址"
+        );
+    }
 
     let mut last_error = None;
     let mut attempted: Vec<SocketAddr> = Vec::new();
+    let retryable = is_idempotent_method(&method);
+
+    // 非幂等请求（POST/PUT/PATCH/DELETE）只在首个候选上发送一次，绝不在请求
+    // 可能已经到达上游后换地址重发，否则论坛发帖、回复、点赞等操作可能重复。
+    if !retryable {
+        let addr = upstream.addrs[0];
+        log_upstream_attempt(
+            state,
+            request_host,
+            path_and_query,
+            upstream_scheme,
+            &upstream,
+            addr,
+            false,
+        );
+        return match send_once(
+            state,
+            upstream_scheme,
+            request_host,
+            None,
+            ech_config.clone(),
+            addr,
+            method,
+            headers,
+            body,
+            path_and_query,
+        )
+        .await
+        {
+            Ok(response) => Ok(finish_upstream_success(
+                    state,
+                    request_host,
+                    upstream_port,
+                    path_and_query,
+                    addr,
+                    response,
+                )
+                .await),
+            Err(error) => {
+                log_upstream_failure(state, request_host, path_and_query, addr, &error);
+                report_edge_failure(state, request_host, addr);
+                Err(error)
+            }
+        };
+    }
 
     // Happy Eyeballs 简化版：先对前两个候选地址做 TCP 连接竞速，谁先连上用谁。
     // 只竞速连接，HTTP 请求仍然只发送一次，避免对 POST 等非幂等请求重复提交。
@@ -448,7 +531,7 @@ async fn dispatch_upstream_request(
                     upstream_scheme,
                     request_host,
                     None,
-                    Some(ech_config.clone()),
+                    ech_config.clone(),
                     addr,
                     tcp,
                     method.clone(),
@@ -471,6 +554,7 @@ async fn dispatch_upstream_request(
                     }
                     Err(error) => {
                         log_upstream_failure(state, request_host, path_and_query, addr, &error);
+                        report_edge_failure(state, request_host, addr);
                         last_error = Some(error);
                     }
                 }
@@ -501,7 +585,7 @@ async fn dispatch_upstream_request(
             upstream_scheme,
             request_host,
             None,
-            Some(ech_config.clone()),
+            ech_config.clone(),
             addr,
             method.clone(),
             headers.clone(),
@@ -523,13 +607,18 @@ async fn dispatch_upstream_request(
             }
             Err(error) => {
                 log_upstream_failure(state, request_host, path_and_query, addr, &error);
+                report_edge_failure(state, request_host, addr);
                 last_error = Some(error);
             }
         }
     }
 
     Err(last_error
-        .unwrap_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 所有上游地址都握手失败")))
+        .unwrap_or_else(|| anyhow::anyhow!("{request_host} 所有上游地址都连接失败")))
+}
+
+fn is_idempotent_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)
 }
 
 fn log_upstream_attempt(
@@ -694,8 +783,9 @@ async fn send_once_with_tcp(
                         negotiated_protocol: "h2",
                     });
                 }
-                Err(_) => {
+                Err(error) => {
                     remove_h2_sender(state, &pool_key).await;
+                    return Err(error).context("failed to contact upstream over pooled HTTP/2");
                 }
             }
         } else {
@@ -808,8 +898,7 @@ async fn connect_tls(
         let mut tls_config = ClientConfig::builder_with_provider(provider.into())
             .with_ech(EchMode::Enable(ech_config))
             .context("failed to configure upstream ECH mode")?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_root_certificates(state.upstream_roots.clone())
             .with_no_client_auth();
         tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         TlsConnector::from(Arc::new(tls_config))
@@ -870,11 +959,357 @@ async fn connect_tcp(addr: SocketAddr) -> Result<tokio::net::TcpStream> {
     Ok(stream)
 }
 
-async fn resolve_upstream(state: &AppState, host: &str, port: u16) -> Result<ResolvedUpstream> {
+const EDGE_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const EDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const EDGE_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn edge_probe_host(config: &AppConfig) -> Option<String> {
+    let configured = config.server_common_name.trim().to_ascii_lowercase();
+    if !configured.is_empty() && config.matches_proxy_host(&configured) {
+        return Some(configured);
+    }
+    if config.matches_proxy_host("linux.do") {
+        return Some("linux.do".to_string());
+    }
+    config
+        .proxy_domains
+        .iter()
+        .map(|domain| domain.trim().trim_start_matches("*.").to_ascii_lowercase())
+        .find(|domain| !domain.is_empty())
+}
+
+fn spawn_edge_refresh(state: &Arc<AppState>, force: bool) {
+    if !state.config.edge_pool || state.config.edge_override().is_some() {
+        return;
+    }
+    if state.edge_refresh_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if !state.edge_pool.begin_refresh(EDGE_REFRESH_COOLDOWN, force) {
+        state.edge_refresh_running.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    let state = state.clone();
+    tokio::spawn(async move {
+        let result = refresh_edge_pool(&state).await;
+        match result {
+            Ok(Some(winner)) => {
+                let message = format!(
+                    "edge winner {} family={} source={:?} latency={}ms",
+                    winner.ip,
+                    if winner.ip.is_ipv6() { "ipv6" } else { "ipv4" },
+                    winner.source,
+                    winner.latency.as_millis()
+                );
+                let _ = runtime_log::append(&state.paths, "INFO", "edge", &message);
+                let edge_state = state::EdgeRuntimeState {
+                    ip: winner.ip.to_string(),
+                    family: if winner.ip.is_ipv6() {
+                        "ipv6".to_string()
+                    } else {
+                        "ipv4".to_string()
+                    },
+                    source: winner.source.as_str().to_string(),
+                    latency_ms: winner.latency.as_millis() as u64,
+                    probe_host: winner.probe_host.clone(),
+                    updated_at: unix_timestamp_secs(),
+                };
+                let _ = state::write_edge_state(&state.paths, &edge_state);
+                state.edge_pool.set_winner(winner);
+            }
+            Ok(None) => {
+                let _ = runtime_log::append(
+                    &state.paths,
+                    "WARN",
+                    "edge",
+                    "edge selection finished without a verified candidate; falling back to DoH addresses",
+                );
+            }
+            Err(error) => {
+                let message = format!("edge selection failed: {error:#}");
+                let _ = runtime_log::append(&state.paths, "WARN", "edge", &message);
+                eprintln!("{message}");
+            }
+        }
+        state.edge_refresh_running.store(false, Ordering::SeqCst);
+    });
+}
+
+fn report_edge_failure(state: &Arc<AppState>, request_host: &str, addr: SocketAddr) {
+    if !state.config.matches_proxy_host(request_host) {
+        return;
+    }
+    if state.edge_pool.note_failure(addr.ip()) {
+        spawn_edge_refresh(state, true);
+    }
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+async fn refresh_edge_pool(state: &Arc<AppState>) -> Result<Option<EdgeWinner>> {
+    let probe_host = edge_probe_host(&state.config)
+        .ok_or_else(|| anyhow::anyhow!("没有可用于边缘探测的接管域名"))?;
+    let upstream_url = reqwest::Url::parse(&state.config.upstream)
+        .with_context(|| format!("failed to parse upstream URL {}", state.config.upstream))?;
+    if !upstream_url.scheme().eq_ignore_ascii_case("https") {
+        anyhow::bail!("边缘优选只支持 HTTPS 上游");
+    }
+    let port = upstream_url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("upstream URL is missing port"))?;
+
+    let base = resolve_upstream_base(state, &probe_host, port, true).await?;
+    let ech_config = base
+        .ech_config
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("{probe_host} 没有可用的 ECH 配置"))?;
+
+    let mut candidates = custom_edge_candidates(state, port).await;
+    for addr in &base.addrs {
+        if edge::is_cloudflare_ip(addr.ip()) {
+            candidates.push(Candidate {
+                ip: addr.ip(),
+                source: CandidateSource::Own,
+            });
+        }
+    }
+    candidates.extend(vendor_edge_candidates(port).await);
+
+    let prefer_ipv6 = state
+        .edge_pool
+        .family_affinity()
+        .unwrap_or(state.config.managed_prefer_ipv6);
+    let (v4_samples, v6_samples) = if prefer_ipv6 { (10, 10) } else { (16, 6) };
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    for ip in edge::sample_cloudflare_ips(seed, v4_samples, v6_samples) {
+        candidates.push(Candidate {
+            ip,
+            source: CandidateSource::Sampled,
+        });
+    }
+
+    let mut candidates = edge::deduplicate_candidates(candidates, edge::MAX_CANDIDATES);
+    if candidates.is_empty() {
+        anyhow::bail!("没有可用于边缘优选的候选地址");
+    }
+    edge::sort_for_family(&mut candidates, prefer_ipv6);
+
+    let successes = probe_edge_candidates(state, &probe_host, port, &ech_config, candidates).await;
+    let Some(chosen) = edge::choose_winner(
+        successes,
+        state.edge_pool.family_affinity(),
+        state.config.managed_prefer_ipv6,
+    ) else {
+        return Ok(None);
+    };
+
+    Ok(Some(EdgeWinner {
+        ip: chosen.candidate.ip,
+        probe_host,
+        source: chosen.candidate.source,
+        latency: chosen.latency,
+        selected_at: Instant::now(),
+    }))
+}
+
+async fn custom_edge_candidates(state: &AppState, port: u16) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for raw in &state.config.edge_candidates {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let ips = if let Ok(ip) = value.parse::<IpAddr>() {
+            vec![ip]
+        } else {
+            resolve_system_ips(value, port).await
+        };
+        for ip in ips {
+            if edge::is_cloudflare_ip(ip) {
+                candidates.push(Candidate {
+                    ip,
+                    source: CandidateSource::Custom,
+                });
+            }
+        }
+    }
+    candidates
+}
+
+async fn vendor_edge_candidates(port: u16) -> Vec<Candidate> {
+    let domains = VENDOR_DOMAINS
+        .iter()
+        .map(|domain| (*domain).to_string())
+        .collect::<Vec<_>>();
+    resolve_system_ips_many(&domains, port)
+        .await
+        .into_iter()
+        .filter(|ip| edge::is_cloudflare_ip(*ip))
+        .map(|ip| Candidate {
+            ip,
+            source: CandidateSource::Vendor,
+        })
+        .collect()
+}
+
+async fn resolve_system_ips(host: &str, port: u16) -> Vec<IpAddr> {
+    let lookup = tokio::net::lookup_host((host, port));
+    match tokio::time::timeout(Duration::from_secs(2), lookup).await {
+        Ok(Ok(addresses)) => addresses.map(|address| address.ip()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn resolve_system_ips_many(domains: &[String], port: u16) -> Vec<IpAddr> {
+    let mut set = tokio::task::JoinSet::new();
+    for domain in domains {
+        let domain = domain.clone();
+        set.spawn(async move { resolve_system_ips(&domain, port).await });
+    }
+
+    let mut addresses = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok(ips))) => addresses.extend(ips),
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    addresses
+}
+
+async fn probe_edge_candidates(
+    state: &Arc<AppState>,
+    probe_host: &str,
+    port: u16,
+    ech_config: &EchConfig,
+    candidates: Vec<Candidate>,
+) -> Vec<ProbeSuccess> {
+    let mut set = tokio::task::JoinSet::new();
+    for candidate in candidates {
+        let state = state.clone();
+        let probe_host = probe_host.to_string();
+        let ech_config = ech_config.clone();
+        set.spawn(async move {
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                EDGE_PROBE_TIMEOUT,
+                probe_edge_candidate(state.as_ref(), &probe_host, port, candidate.ip, ech_config),
+            )
+            .await;
+            match result {
+                Ok(Ok(())) => Some(ProbeSuccess {
+                    candidate,
+                    latency: started.elapsed(),
+                }),
+                _ => None,
+            }
+        });
+    }
+
+    let mut successes = Vec::new();
+    let deadline = tokio::time::Instant::now() + EDGE_PROBE_TOTAL_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok(Some(success)))) => successes.push(success),
+            Ok(Some(Ok(None))) => {}
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    successes
+}
+
+async fn probe_edge_candidate(
+    state: &AppState,
+    probe_host: &str,
+    port: u16,
+    ip: IpAddr,
+    ech_config: EchConfig,
+) -> Result<()> {
+    let tcp = connect_tcp(SocketAddr::new(ip, port)).await?;
+
+    let provider = aws_lc_rs::default_provider();
+    let mut tls_config = ClientConfig::builder_with_provider(provider.into())
+        .with_ech(EchMode::Enable(ech_config))
+        .context("failed to configure edge probe ECH mode")?
+        .with_root_certificates(state.upstream_roots.clone())
+        .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = TlsConnector::from(Arc::new(tls_config));
+    let server_name = ServerName::try_from(probe_host.to_string())
+        .context("failed to construct edge probe SNI")?;
+    let tls_stream = connector
+        .connect(server_name, tcp)
+        .await
+        .with_context(|| format!("failed edge probe TLS handshake with {ip}"))?;
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/cdn-cgi/trace")
+        .header(HOST, probe_host)
+        .body(Full::new(Bytes::new()))
+        .context("failed to build edge trace request")?;
+    let response = send_over_io(TokioIo::new(tls_stream), request)
+        .await
+        .context("failed to send edge trace request")?;
+    if !response.status().is_success() {
+        anyhow::bail!("edge trace returned HTTP {}", response.status());
+    }
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .context("failed to read edge trace response")?
+        .to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    if !edge::trace_matches(&body, probe_host) {
+        anyhow::bail!("edge trace did not report h={probe_host}");
+    }
+    Ok(())
+}
+
+async fn resolve_upstream(
+    state: &AppState,
+    host: &str,
+    port: u16,
+    use_tls: bool,
+) -> Result<ResolvedUpstream> {
+    let mut upstream = resolve_upstream_base(state, host, port, use_tls).await?;
+    apply_edge_winner(state, host, port, &mut upstream);
+    Ok(upstream)
+}
+
+async fn resolve_upstream_base(
+    state: &AppState,
+    host: &str,
+    port: u16,
+    use_tls: bool,
+) -> Result<ResolvedUpstream> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ResolvedUpstream {
             addrs: vec![SocketAddr::new(ip, port)],
             ech_config: None,
+            allow_plain_sni: true,
+            edge_eligible: false,
         });
     }
 
@@ -913,6 +1348,35 @@ async fn resolve_upstream(state: &AppState, host: &str, port: u16) -> Result<Res
         .map(parse_dns_host_override)
         .transpose()?;
 
+    if !use_tls {
+        let (ips, _ttl) = if let Some(edge_override) = edge_override.clone() {
+            match edge_override {
+                DnsHostOverride::Addresses(ips) => (ips, None),
+                DnsHostOverride::Alias(alias) => doh_lookup_ip_addrs(state, &alias).await?,
+            }
+        } else if let Some(override_target) = override_target.as_ref() {
+            match override_target {
+                DnsHostOverride::Addresses(ips) => (ips.clone(), None),
+                DnsHostOverride::Alias(alias) => doh_lookup_ip_addrs(state, alias).await?,
+            }
+        } else {
+            doh_lookup_ip_addrs(state, host).await?
+        };
+        if ips.is_empty() {
+            anyhow::bail!("upstream host {host} resolved to no addresses");
+        }
+        let addrs = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect::<Vec<_>>();
+        return Ok(ResolvedUpstream {
+            addrs,
+            ech_config: None,
+            allow_plain_sni: true,
+            edge_eligible: false,
+        });
+    }
+
     if let Some(DnsHostOverride::Addresses(ips)) = override_target.as_ref() {
         let upstream = ResolvedUpstream {
             addrs: ips
@@ -921,6 +1385,8 @@ async fn resolve_upstream(state: &AppState, host: &str, port: u16) -> Result<Res
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect::<Vec<_>>(),
             ech_config: None,
+            allow_plain_sni: true,
+            edge_eligible: false,
         };
         write_cached_upstream(
             state,
@@ -1002,7 +1468,12 @@ async fn resolve_upstream(state: &AppState, host: &str, port: u16) -> Result<Res
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect::<Vec<_>>();
-    let upstream = ResolvedUpstream { addrs, ech_config };
+    let upstream = ResolvedUpstream {
+        addrs,
+        ech_config,
+        allow_plain_sni: false,
+        edge_eligible: true,
+    };
     let resolve_ttl = min_duration_options(binding_ttl, min_duration_options(addr_ttl, extra_ttl))
         .unwrap_or(FALLBACK_RESOLVE_CACHE_TTL);
     write_cached_upstream(state, cache_key.clone(), upstream.clone(), resolve_ttl).await;
@@ -1029,6 +1500,30 @@ async fn resolve_upstream(state: &AppState, host: &str, port: u16) -> Result<Res
         ),
     );
     Ok(upstream)
+}
+
+fn apply_edge_winner(
+    state: &AppState,
+    host: &str,
+    port: u16,
+    upstream: &mut ResolvedUpstream,
+) {
+    if !upstream.edge_eligible || !state.config.matches_proxy_host(host) {
+        return;
+    }
+    let Some(winner) = state.edge_pool.winner() else {
+        return;
+    };
+
+    let winner_family = winner.ip.is_ipv6();
+    let winner_addr = SocketAddr::new(winner.ip, port);
+    let mut addrs = vec![winner_addr];
+    for addr in &upstream.addrs {
+        if addr.ip().is_ipv6() == winner_family && !addrs.contains(addr) {
+            addrs.push(*addr);
+        }
+    }
+    upstream.addrs = addrs;
 }
 
 async fn resolve_https_binding(
@@ -1434,6 +1929,7 @@ fn min_duration_options(left: Option<Duration>, right: Option<Duration>) -> Opti
     }
 }
 
+#[derive(Clone)]
 enum DnsHostOverride {
     Alias(String),
     Addresses(Vec<IpAddr>),
@@ -1472,12 +1968,45 @@ fn log_upstream_debug(state: &AppState, host: &str, path_and_query: &str, messag
         return;
     }
 
+    let path = redact_log_path(path_and_query);
     let _ = runtime_log::append(
         &state.paths,
         "INFO",
         "proxy-upstream",
-        &format!("host={host} path={path_and_query} {message}"),
+        &format!("host={host} path={path} {message}"),
     );
+}
+
+/// 日志里只保留路径，并隐藏看起来像一次性令牌的长片段。
+///
+/// 不能直接记录 request URI：注册/重置/附件/签名 URL 等参数可能带一次性令牌，
+/// 而 README 又鼓励用户回传 operations.log。
+fn redact_log_path(path_and_query: &str) -> String {
+    let path = path_and_query.split('?').next().unwrap_or("/");
+    let mut redacted = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            redacted.push('/');
+        }
+        if segment.len() >= 24
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            redacted.push_str("[redacted]");
+        } else {
+            redacted.push_str(segment);
+        }
+    }
+
+    const MAX_LOG_PATH_CHARS: usize = 160;
+    if redacted.chars().count() > MAX_LOG_PATH_CHARS {
+        let mut shortened = redacted.chars().take(MAX_LOG_PATH_CHARS).collect::<String>();
+        shortened.push_str("...");
+        shortened
+    } else {
+        redacted
+    }
 }
 
 fn format_socket_addrs(addrs: &[SocketAddr]) -> String {
@@ -1848,46 +2377,6 @@ fn read_u16(bytes: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_be_bytes([slice[0], slice[1]]))
 }
 
-#[derive(Debug)]
-struct NoCertificateVerification;
-
-impl ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<ServerCertVerified, RustlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 fn extract_host(headers: &HeaderMap, uri: &http::Uri, config: &AppConfig) -> Option<String> {
     uri.authority()
         .map(|authority| authority.host().to_ascii_lowercase())
@@ -2115,6 +2604,19 @@ mod tests {
         headers.insert("cf-ray", http::HeaderValue::from_static("abc123-FRA"));
         assert!(describe_cf_challenge(http::StatusCode::FORBIDDEN, &headers).is_none());
         assert!(describe_cf_challenge(http::StatusCode::OK, &http::HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn log_path_drops_query_and_redacts_long_token_segments() {
+        assert_eq!(
+            redact_log_path("/t/topic/123?token=secret"),
+            "/t/topic/123"
+        );
+        assert_eq!(
+            redact_log_path("/activate/0123456789abcdef0123456789abcdef"),
+            "/activate/[redacted]"
+        );
+        assert_eq!(redact_log_path("/t/123"), "/t/123");
     }
 
     #[tokio::test]

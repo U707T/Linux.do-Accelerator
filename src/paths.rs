@@ -23,6 +23,10 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    pub fn edge_state_path(&self) -> PathBuf {
+        self.runtime_dir.join("edge-state.json")
+    }
+
     pub fn resolve(config_override: Option<PathBuf>) -> Result<Self> {
         let (default_config_dir, default_data_dir) = default_app_dirs()?;
         let default_config_path = default_config_dir.join("linuxdo-accelerator.toml");

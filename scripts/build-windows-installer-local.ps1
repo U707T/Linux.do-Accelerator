@@ -32,16 +32,21 @@ New-Item -ItemType Directory -Force -Path $unicodePlugins | Out-Null
 $appIdZip = Join-Path $tempDir 'NSIS-ApplicationID.zip'
 $utilsDll = Join-Path $tempDir 'nsis_tauri_utils.dll'
 
-curl.exe -L -k --retry 5 --retry-delay 2 --fail `
+curl.exe -L --retry 5 --retry-delay 2 --fail `
   -o $appIdZip `
   'https://github.com/tauri-apps/binary-releases/releases/download/nsis-plugins-v0/NSIS-ApplicationID.zip'
 
-curl.exe -L -k --retry 5 --retry-delay 2 --fail `
+curl.exe -L --retry 5 --retry-delay 2 --fail `
   -o $utilsDll `
   'https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.2.1/nsis_tauri_utils.dll'
 
-$utilsHash = (Get-FileHash -LiteralPath $utilsDll -Algorithm SHA1).Hash.ToUpperInvariant()
-if ($utilsHash -ne '53A7CFAEB6A4A9653D6D5FBFF02A3C3B8720130A') {
+$appIdHash = (Get-FileHash -LiteralPath $appIdZip -Algorithm SHA256).Hash.ToUpperInvariant()
+if ($appIdHash -ne '1C2772B0EDFB0F96A7524734D6C8FAC1FC011F26221FAF88F3ED2C950F0C06C0') {
+  throw "NSIS-ApplicationID.zip hash mismatch: $appIdHash"
+}
+
+$utilsHash = (Get-FileHash -LiteralPath $utilsDll -Algorithm SHA256).Hash.ToUpperInvariant()
+if ($utilsHash -ne '0EED48313A7F904D7CC1977B70000AB3F11F18CADC8E6A69B807D288CA71F9DB') {
   throw "nsis_tauri_utils.dll hash mismatch: $utilsHash"
 }
 

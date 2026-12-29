@@ -7,8 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::AppPaths;
-use crate::platform::is_process_running;
-use crate::platform::sync_user_ownership;
+use crate::platform::{is_accelerator_process, process_start_time, sync_user_ownership};
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +30,42 @@ pub struct UiWindowState {
     pub outer_x: f32,
     pub outer_y: f32,
     pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRuntimeState {
+    pub ip: String,
+    pub family: String,
+    pub source: String,
+    pub latency_ms: u64,
+    pub probe_host: String,
+    pub updated_at: u64,
+}
+
+/// PID 文件内容。除 PID 外记录进程创建时间；旧版本只写数字，读取时仍能解析。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PidRecord {
+    pub pid: u32,
+    #[serde(default)]
+    pub start_time: Option<u64>,
+}
+
+impl PidRecord {
+    pub fn for_pid(pid: u32) -> Self {
+        Self {
+            pid,
+            start_time: process_start_time(pid),
+        }
+    }
+
+    /// 这个 PID 现在是否仍然是当初记录的那个本程序进程。
+    pub fn is_running(&self) -> bool {
+        match self.start_time {
+            Some(start_time) => process_start_time(self.pid) == Some(start_time),
+            // 旧版本只记录了 PID，只能退回到可执行文件名判断。
+            None => is_accelerator_process(self.pid),
+        }
+    }
 }
 
 impl Default for ServiceState {
@@ -59,7 +94,9 @@ pub fn read(paths: &AppPaths) -> Result<ServiceState> {
 
 pub fn refresh(paths: &AppPaths) -> Result<ServiceState> {
     let mut state = read(paths)?;
-    let live_pid = read_pid(paths)?.filter(|pid| is_process_running(*pid));
+    let live_pid = read_pid_record(paths)?
+        .filter(|record| record.is_running())
+        .map(|record| record.pid);
 
     if let Some(pid) = live_pid {
         let mut changed = false;
@@ -151,20 +188,35 @@ pub fn mark_error(paths: &AppPaths, message: &str) -> Result<()> {
 }
 
 pub fn write_pid(paths: &AppPaths, pid: u32) -> Result<()> {
-    replace_file(&paths.pid_path, pid.to_string().as_bytes())?;
+    let record = PidRecord::for_pid(pid);
+    let content =
+        serde_json::to_string_pretty(&record).context("failed to serialize PID record")?;
+    replace_file(&paths.pid_path, content.as_bytes())?;
     sync_user_ownership(&paths.pid_path)?;
     Ok(())
 }
 
 pub fn read_pid(paths: &AppPaths) -> Result<Option<u32>> {
+    Ok(read_pid_record(paths)?.map(|record| record.pid))
+}
+
+pub fn read_pid_record(paths: &AppPaths) -> Result<Option<PidRecord>> {
     if !paths.pid_path.exists() {
         return Ok(None);
     }
 
     let value = fs::read_to_string(&paths.pid_path)
         .with_context(|| format!("failed to read {}", paths.pid_path.display()))?;
-    let pid = value.trim().parse::<u32>().ok();
-    Ok(pid)
+    let trimmed = value.trim();
+    if let Ok(record) = serde_json::from_str::<PidRecord>(trimmed) {
+        return Ok(Some(record));
+    }
+
+    // 兼容 0.0.1 及更早版本写入的纯数字 PID 文件。
+    Ok(trimmed.parse::<u32>().ok().map(|pid| PidRecord {
+        pid,
+        start_time: None,
+    }))
 }
 
 pub fn clear_pid_if_matches(paths: &AppPaths, expected_pid: u32) -> Result<bool> {
@@ -228,6 +280,28 @@ pub fn read_ui_window(paths: &AppPaths) -> Result<Option<UiWindowState>> {
     Ok(Some(window))
 }
 
+pub fn read_edge_state(paths: &AppPaths) -> Result<Option<EdgeRuntimeState>> {
+    let path = paths.edge_state_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let content = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let edge = serde_json::from_str(&content)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok(Some(edge))
+}
+
+pub fn write_edge_state(paths: &AppPaths, edge: &EdgeRuntimeState) -> Result<()> {
+    let path = paths.edge_state_path();
+    let content = serde_json::to_string_pretty(edge)
+        .context("failed to serialize edge runtime state")?;
+    replace_file(&path, content.as_bytes())?;
+    sync_user_ownership(&path)?;
+    Ok(())
+}
+
 pub fn write_ui_window(paths: &AppPaths, outer_x: f32, outer_y: f32) -> Result<()> {
     let window = UiWindowState {
         outer_x,
@@ -287,4 +361,25 @@ fn move_file_replace(src: &Path, dst: &Path) -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("MoveFileExW failed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PidRecord;
+
+    #[test]
+    fn current_process_record_matches_itself() {
+        let record = PidRecord::for_pid(std::process::id());
+        assert!(record.start_time.is_some());
+        assert!(record.is_running());
+    }
+
+    #[test]
+    fn record_with_wrong_start_time_does_not_match() {
+        let record = PidRecord {
+            pid: std::process::id(),
+            start_time: Some(0),
+        };
+        assert!(!record.is_running());
+    }
 }

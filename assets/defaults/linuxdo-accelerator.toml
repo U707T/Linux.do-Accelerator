@@ -2,8 +2,9 @@ listen_host = "127.211.73.84"
 hosts_ip = "127.211.73.84"
 http_port = 80
 https_port = 443
+# upstream 的协议和端口生效；Host / SNI 始终跟随浏览器请求的域名，
+# 不会因为这里换了主机名而改写。
 upstream = "https://linux.do"
-fake_sni = "www.cloudflare.com"
 
 doh_endpoints = [
     "https://aaa.ddd.oaifree.com/query-dns",
@@ -11,6 +12,12 @@ doh_endpoints = [
 managed_prefer_ipv6 = false
 dns_hosts = {}
 edge_node = ""
+# 多线路边缘优选：从 DoH、系统 DNS 和自定义节点收集候选 Cloudflare 边缘，
+# 用 ECH 握手 + /cdn-cgi/trace 验证后固定同一个出口地址。设为 false 可退回
+# 仅使用当前域名 DoH 返回的地址。
+edge_pool = true
+# 额外候选边缘，元素可以是 IP 或域名；只在本机使用。
+edge_candidates = []
 # example:
 # dns_hosts = { "example.com" = "1.1.1.1", "*.example.com" = "domain:real.example.net" }
 # edge_node = "2606:4700:10::6814:10ea"

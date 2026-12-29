@@ -1,6 +1,5 @@
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -104,8 +103,6 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
     }
 
     let pid = std::process::id();
-    state::write_pid(&paths, pid)?;
-    state::mark_running(&paths, pid)?;
     let ui_managed_shutdown = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let watchdog = spawn_ui_lease_watchdog(paths.clone(), ui_managed_shutdown.clone(), shutdown_tx);
@@ -121,6 +118,15 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
         );
         return Ok(());
     }
+    let cleanup_result = cleanup_after_proxy_exit(&paths, &config);
+    if let Err(error) = &cleanup_result {
+        log_warn(
+            &paths,
+            "daemon",
+            &format!("退出清理存在残留: {error:#}"),
+        );
+    }
+
     match &result {
         Ok(_) => {
             log_info(&paths, "daemon", "加速服务已正常退出");
@@ -131,7 +137,7 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
             let _ = state::mark_error(&paths, &error.to_string());
         }
     }
-    result
+    result.and(cleanup_result)
 }
 
 pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
@@ -139,6 +145,7 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
     log_info(&paths, "helper-start", "收到启动请求，开始准备加速环境");
     let _ = AppConfig::migrate_config_if_needed(&paths.config_path)?;
     let config = AppConfig::load_or_create(&paths.config_path)?;
+    let mut hosts_applied = false;
     let start_result = (|| -> Result<()> {
         ensure_elevated(&config, true)?;
         ensure_loopback_alias(&config)?;
@@ -146,13 +153,14 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
         let bundle = ensure_bundle(&config, &paths.cert_dir)?;
         install_ca(&bundle.ca_cert_path, &config.ca_common_name)?;
 
-        let current = reconcile_running_state(&paths, &config)?;
+        let current = reconcile_running_state(&paths)?;
         if current.running {
             log_info(&paths, "helper-start", "检测到旧服务仍在运行，正在重启以加载新证书");
-            stop_running_daemon(&paths, &config)?;
+            stop_running_daemon(&paths)?;
         }
 
         apply_hosts(&config, &paths)?;
+        hosts_applied = true;
         let _ = flush_dns_cache();
         state::mark_starting(&paths)?;
 
@@ -162,12 +170,11 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
             paths.config_path.to_string_lossy().into_owned(),
             "daemon".to_string(),
         ];
-        let child_pid = spawn_detached(&cli_binary, &args)?;
-        state::write_pid(&paths, child_pid)?;
+        let _child_pid = spawn_detached(&cli_binary, &args)?;
 
-        wait_until_running(&paths, &config, Duration::from_secs(10))?;
+        wait_until_running(&paths, Duration::from_secs(10))?;
         thread::sleep(Duration::from_millis(800));
-        let current = reconcile_running_state(&paths, &config)?;
+        let current = reconcile_running_state(&paths)?;
         if !current.running {
             if let Some(error) = current.last_error {
                 bail!(error);
@@ -183,7 +190,7 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
             Ok(())
         }
         Err(error) => {
-            if reconcile_running_state(&paths, &config)
+            if reconcile_running_state(&paths)
                 .map(|state| state.running)
                 .unwrap_or(false)
             {
@@ -195,7 +202,12 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
                 return Ok(());
             }
 
-            let _ = remove_hosts(&paths);
+            if hosts_applied {
+                let (_hosts_message, hosts_warning) = restore_hosts_after_stop(&paths);
+                if let Some(warning) = hosts_warning {
+                    log_warn(&paths, "helper-start", &format!("启动失败后恢复 hosts 有问题：{warning}"));
+                }
+            }
             let _ = remove_loopback_alias(&config);
             let _ = state::clear_pid(&paths);
             let _ = state::mark_error(&paths, &format!("{error:#}"));
@@ -212,7 +224,7 @@ pub fn helper_stop(config_path: Option<PathBuf>) -> Result<()> {
         let config = AppConfig::load_or_create(&paths.config_path)?;
         ensure_elevated(&config, true)?;
         if let Some(issue) = terminate_running_service(&paths)? {
-            let _ = reconcile_running_state(&paths, &config);
+            let _ = reconcile_running_state(&paths);
             bail!(issue);
         }
 
@@ -277,7 +289,7 @@ pub fn cleanup(config_path: Option<PathBuf>) -> Result<()> {
         if let Err(error) = remove_loopback_alias(&config) {
             issues.push(format!("failed to remove loopback alias: {error:#}"));
         }
-        if let Err(error) = uninstall_ca(&config.ca_common_name) {
+        if let Err(error) = uninstall_ca(&config.ca_common_name, &paths.cert_dir) {
             issues.push(format!("failed to uninstall certificate: {error:#}"));
         }
         if let Err(error) = state::clear_pid(&paths) {
@@ -394,7 +406,7 @@ pub fn uninstall_certificate(config_path: Option<PathBuf>) -> Result<()> {
     let result = (|| -> Result<()> {
         let config = AppConfig::load_or_create(&paths.config_path)?;
         ensure_elevated(&config, true)?;
-        uninstall_ca(&config.ca_common_name)?;
+        uninstall_ca(&config.ca_common_name, &paths.cert_dir)?;
         state::mark_stopped(&paths, "根证书已卸载")?;
         Ok(())
     })();
@@ -407,41 +419,18 @@ pub fn uninstall_certificate(config_path: Option<PathBuf>) -> Result<()> {
 
 pub fn status(config_path: Option<PathBuf>) -> Result<state::ServiceState> {
     let paths = resolve_paths(config_path)?;
-    let config = AppConfig::load_or_create(&paths.config_path)?;
-    reconcile_running_state(&paths, &config)
+    let _ = AppConfig::load_or_create(&paths.config_path)?;
+    reconcile_running_state(&paths)
 }
 
-fn reconcile_running_state(paths: &AppPaths, config: &AppConfig) -> Result<state::ServiceState> {
-    let current = state::refresh(paths)?;
-    if current.running {
-        return Ok(current);
-    }
-
-    if let Some(pid) = discover_running_daemon_pid(paths) {
-        state::write_pid(paths, pid)?;
-        state::mark_running(paths, pid)?;
-        return state::refresh(paths);
-    }
-
-    if proxy_ports_ready(config) {
-        let repaired = state::ServiceState {
-            running: true,
-            pid: None,
-            status_text: "加速中".to_string(),
-            last_error: None,
-            updated_at: now_ts(),
-        };
-        state::write(paths, &repaired)?;
-        return Ok(repaired);
-    }
-
-    Ok(current)
+fn reconcile_running_state(paths: &AppPaths) -> Result<state::ServiceState> {
+    state::refresh(paths)
 }
 
-fn wait_until_running(paths: &AppPaths, config: &AppConfig, timeout: Duration) -> Result<()> {
+fn wait_until_running(paths: &AppPaths, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        let state = reconcile_running_state(paths, config)?;
+        let state = reconcile_running_state(paths)?;
         if state.running {
             return Ok(());
         }
@@ -452,27 +441,6 @@ fn wait_until_running(paths: &AppPaths, config: &AppConfig, timeout: Duration) -
     }
 
     bail!("daemon start timed out")
-}
-
-#[cfg_attr(not(target_family = "unix"), allow(unused_variables))]
-fn discover_running_daemon_pid(paths: &AppPaths) -> Option<u32> {
-
-    None
-}
-
-fn proxy_ports_ready(config: &AppConfig) -> bool {
-    tcp_port_ready(&config.listen_host, config.http_port)
-        && tcp_port_ready(&config.listen_host, config.https_port)
-}
-
-fn tcp_port_ready(host: &str, port: u16) -> bool {
-    let Ok(addresses) = format!("{host}:{port}").to_socket_addrs() else {
-        return false;
-    };
-
-    addresses
-        .into_iter()
-        .any(|address| TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok())
 }
 
 fn now_ts() -> u64 {
@@ -491,31 +459,33 @@ fn ensure_service_stopped_for_hosts_change(paths: &AppPaths, command_name: &str)
 }
 
 fn terminate_running_service(paths: &AppPaths) -> Result<Option<String>> {
-    if let Some(pid) = state::read_pid(paths)? {
-        if is_process_running(pid) {
-            if let Err(error) = terminate_process(pid) {
+    if let Some(record) = state::read_pid_record(paths)? {
+        if !record.is_running() {
+            return Ok(None);
+        }
+        let pid = record.pid;
+        if let Err(error) = terminate_process(pid) {
+            return Ok(Some(format!(
+                "failed to terminate running service pid {pid}: {error:#}"
+            )));
+        }
+        if let Err(error) = wait_until_stopped(&record, Duration::from_secs(5)) {
+            if let Err(force_error) = terminate_process_force(pid) {
                 return Ok(Some(format!(
-                    "failed to terminate running service pid {pid}: {error:#}"
+                    "running service pid {pid} did not stop after SIGTERM ({error:#}); SIGKILL also failed: {force_error:#}"
                 )));
             }
-            if let Err(error) = wait_until_stopped(pid, Duration::from_secs(5)) {
-                if let Err(force_error) = terminate_process_force(pid) {
-                    return Ok(Some(format!(
-                        "running service pid {pid} did not stop after SIGTERM ({error:#}); SIGKILL also failed: {force_error:#}"
-                    )));
-                }
-                if let Err(force_wait_error) = wait_until_stopped(pid, Duration::from_secs(3)) {
-                    return Ok(Some(format!(
-                        "running service pid {pid} did not stop cleanly after SIGTERM ({error:#}) and SIGKILL ({force_wait_error:#})"
-                    )));
-                }
+            if let Err(force_wait_error) = wait_until_stopped(&record, Duration::from_secs(3)) {
+                return Ok(Some(format!(
+                    "running service pid {pid} did not stop cleanly after SIGTERM ({error:#}) and SIGKILL ({force_wait_error:#})"
+                )));
             }
         }
     }
     Ok(None)
 }
 
-fn stop_running_daemon(paths: &AppPaths, config: &AppConfig) -> Result<()> {
+fn stop_running_daemon(paths: &AppPaths) -> Result<()> {
     if let Some(issue) = terminate_running_service(paths)? {
         log_warn(
             paths,
@@ -523,7 +493,7 @@ fn stop_running_daemon(paths: &AppPaths, config: &AppConfig) -> Result<()> {
             &format!("停止旧服务时出现问题：{issue}"),
         );
     }
-    let _ = reconcile_running_state(paths, config);
+    let _ = reconcile_running_state(paths);
     let _ = state::clear_pid(paths);
     thread::sleep(Duration::from_millis(300));
     Ok(())
@@ -651,16 +621,16 @@ fn restore_hosts_after_stop(paths: &AppPaths) -> (String, Option<String>) {
     }
 }
 
-fn wait_until_stopped(pid: u32, timeout: Duration) -> Result<()> {
+fn wait_until_stopped(record: &state::PidRecord, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if !is_process_running(pid) {
+        if !record.is_running() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(200));
     }
 
-    bail!("process {pid} did not stop within {:?}", timeout)
+    bail!("process {} did not stop within {:?}", record.pid, timeout)
 }
 
 fn cleanup_after_ui_disconnect(paths: &AppPaths, config: &AppConfig) -> Result<()> {
@@ -691,6 +661,30 @@ fn cleanup_after_ui_disconnect(paths: &AppPaths, config: &AppConfig) -> Result<(
         Ok(())
     } else {
         bail!(issues.join("; "));
+    }
+}
+
+fn cleanup_after_proxy_exit(paths: &AppPaths, config: &AppConfig) -> Result<()> {
+    let mut issues = Vec::new();
+    let (hosts_message, hosts_warning) = restore_hosts_after_stop(paths);
+    if let Some(warning) = hosts_warning {
+        issues.push(warning);
+    }
+    if let Err(error) = remove_loopback_alias(config) {
+        issues.push(format!("failed to remove loopback alias: {error:#}"));
+    }
+    if let Err(error) = state::clear_pid(paths) {
+        issues.push(format!("failed to clear pid file: {error:#}"));
+    }
+    let _ = flush_dns_cache();
+
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "{hosts_message}; {}",
+            issues.join("; ")
+        )
     }
 }
 

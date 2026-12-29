@@ -21,8 +21,6 @@ pub struct AppConfig {
     pub https_port: u16,
     #[serde(default = "default_upstream")]
     pub upstream: String,
-    #[serde(default = "default_fake_sni")]
-    pub fake_sni: Option<String>,
     #[serde(default = "default_doh_endpoints")]
     pub doh_endpoints: Vec<String>,
     #[serde(default = "default_managed_prefer_ipv6")]
@@ -31,6 +29,13 @@ pub struct AppConfig {
     pub dns_hosts: BTreeMap<String, String>,
     #[serde(default)]
     pub edge_node: Option<String>,
+    /// 多线路边缘优选：跨 DoH / 系统 DNS / 自定义节点收集候选 Cloudflare 边缘，
+    /// 用 ECH + `/cdn-cgi/trace` 验证后固定赢家。
+    #[serde(default = "default_edge_pool")]
+    pub edge_pool: bool,
+    /// 用户自定义的额外候选边缘（IP 或域名）。
+    #[serde(default = "default_edge_candidates")]
+    pub edge_candidates: Vec<String>,
     #[serde(default = "default_proxy_domains")]
     pub proxy_domains: Vec<String>,
     #[serde(default)]
@@ -78,8 +83,6 @@ struct LegacyMainConfig {
     pub http_port: u16,
     pub https_port: u16,
     pub upstream: String,
-    #[serde(default = "default_fake_sni")]
-    pub fake_sni: Option<String>,
     pub ca_common_name: String,
     pub server_common_name: String,
 }
@@ -95,10 +98,6 @@ impl Default for AppConfig {
     fn default() -> Self {
         default_app_config()
     }
-}
-
-fn default_fake_sni() -> Option<String> {
-    Some("www.cloudflare.com".to_string())
 }
 
 fn default_listen_host() -> String {
@@ -127,6 +126,14 @@ fn default_doh_endpoints() -> Vec<String> {
 
 fn default_managed_prefer_ipv6() -> bool {
     false
+}
+
+fn default_edge_pool() -> bool {
+    true
+}
+
+fn default_edge_candidates() -> Vec<String> {
+    Vec::new()
 }
 
 fn default_proxy_domains() -> Vec<String> {
@@ -352,7 +359,6 @@ fn convert_legacy_config(path: &Path, content: &str) -> Result<AppConfig> {
         http_port: legacy.http_port,
         https_port: legacy.https_port,
         upstream: legacy.upstream,
-        fake_sni: legacy.fake_sni,
         doh_endpoints: legacy_network
             .as_ref()
             .map(|value| value.doh_endpoints.clone())
@@ -361,6 +367,8 @@ fn convert_legacy_config(path: &Path, content: &str) -> Result<AppConfig> {
         managed_prefer_ipv6: default_managed_prefer_ipv6(),
         dns_hosts: BTreeMap::new(),
         edge_node: None,
+        edge_pool: default_edge_pool(),
+        edge_candidates: default_edge_candidates(),
         proxy_domains: legacy_network
             .as_ref()
             .map(|value| value.proxy_domains.clone())
@@ -452,7 +460,6 @@ hosts_ip = "127.0.0.1"
 http_port = 8080
 https_port = 8443
 upstream = "https://linux.do"
-fake_sni = "www.cloudflare.com"
 doh_endpoints = ["https://1.1.1.1/dns-query"]
 managed_prefer_ipv6 = false
 dns_hosts = {}
@@ -503,7 +510,6 @@ server_common_name = "linux.do"
         assert_eq!(config.hosts_ip, "127.0.0.1");
         assert_eq!(config.http_port, 80);
         assert_eq!(config.https_port, 443);
-        assert_eq!(config.fake_sni, Some("www.cloudflare.com".to_string()));
         assert_eq!(reloaded, customized);
 
         cleanup_test_dir(&root);
@@ -716,6 +722,13 @@ server_common_name = "linux.do"
         let config = AppConfig::load_or_create(&config_path).unwrap();
         assert_eq!(config.close_behavior, CloseBehavior::Tray);
         cleanup_test_dir(&root);
+    }
+
+    #[test]
+    fn edge_pool_is_enabled_by_default_with_empty_custom_candidates() {
+        let config = AppConfig::default();
+        assert!(config.edge_pool);
+        assert!(config.edge_candidates.is_empty());
     }
 
     fn write_current_version_marker(config_path: &Path) {
