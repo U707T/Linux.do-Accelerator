@@ -5,7 +5,6 @@ use clap::{Parser, Subcommand};
 
 use crate::autostart;
 use crate::config::AppConfig;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::gui;
 use crate::service;
 
@@ -46,6 +45,8 @@ pub enum Command {
     EnableAutostart,
     /// Remove the auto-start entry for this binary
     DisableAutostart,
+    /// 探测配置里的 DoH 端点是否支持 HTTPS RR（ECH 所需）与普通 A 查询
+    ProbeDoh,
     #[command(hide = true)]
     ConfigJson,
     #[command(hide = true)]
@@ -64,15 +65,9 @@ pub fn run(cli: Cli) -> Result<()> {
     let auto_start = cli.autostart;
     match cli.command {
         None | Some(Command::Gui) => {
-            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
                 let config_path = service::init_config(cli.config.clone())?;
                 gui::run(config_path, auto_start)?;
-            }
-            #[cfg(target_os = "android")]
-            {
-                let _ = auto_start;
-                anyhow::bail!("GUI is not supported on Android yet; use CLI subcommands");
             }
         }
         Some(Command::InitConfig) => {
@@ -130,6 +125,29 @@ pub fn run(cli: Cli) -> Result<()> {
             autostart::disable()?;
             println!("autostart disabled");
         }
+        Some(Command::ProbeDoh) => {
+            let paths = service::resolve_paths(cli.config)?;
+            let config = AppConfig::load_or_create(&paths.config_path)?;
+            run_async(async move {
+                let results = crate::proxy::probe_doh_endpoints(&config).await;
+                if results.is_empty() {
+                    anyhow::bail!("未配置 DoH 端点");
+                }
+                let mut any_https = false;
+                for result in &results {
+                    println!("- {}", result.endpoint);
+                    println!("    A     : {}", result.a_detail);
+                    println!("    HTTPS : {}", result.https_detail);
+                    any_https |= result.https_ok;
+                }
+                if !any_https {
+                    anyhow::bail!(
+                        "没有支持 HTTPS RR (type=HTTPS) 的 DoH 端点，无法获取 ECH 配置"
+                    );
+                }
+                Ok(())
+            })?;
+        }
         Some(Command::ConfigJson) => {
             let paths = service::resolve_paths(cli.config)?;
             let config = AppConfig::load_or_create(&paths.config_path)?;
@@ -143,20 +161,12 @@ pub fn run(cli: Cli) -> Result<()> {
             run_async(service::run_foreground(cli.config, false))?;
         }
         Some(Command::PrivilegedHelper) => {
-            #[cfg(unix)]
-            service::run_privileged_helper(cli.config)?;
-            #[cfg(not(unix))]
             anyhow::bail!("privileged-helper is only supported on Unix");
         }
         Some(Command::TrayShell) => {
-            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
                 let config_path = service::init_config(cli.config)?;
                 gui::run_tray_shell(config_path, cli.tray_ready_file)?;
-            }
-            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-            {
-                anyhow::bail!("tray-shell is not supported on this platform");
             }
         }
     }

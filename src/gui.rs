@@ -1,38 +1,26 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-#[cfg(target_os = "linux")]
-use std::{fs::OpenOptions, io::Write};
 
 use anyhow::{bail, Context, Error, Result};
 use eframe::egui::{self, FontDefinitions, FontFamily, FontId, RichText};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tray_icon::TrayIcon;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tray_icon::TrayIconBuilder;
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::autostart;
 use crate::branding;
-use crate::config::AppConfig;
-#[cfg(target_os = "windows")]
+use crate::config::{AppConfig, CloseBehavior};
 use crate::paths::AppPaths;
 use crate::platform::run_elevated;
 use crate::platform::spawn_detached;
-#[cfg(target_os = "windows")]
 use crate::platform::{apply_app_window_icon, update_windows_shortcuts_for_exe};
-#[cfg(target_os = "windows")]
 use crate::platform::{hide_app_window, restore_app_window};
 use crate::runtime_log::{append as append_runtime_log, read_recent_lines};
 use crate::service;
@@ -52,17 +40,7 @@ const LAUNCHER_CONTENT_SIZE: [f32; 2] = [620.0, 186.0];
 const DETAILS_WINDOW_SIZE: [f32; 2] = [760.0, 520.0];
 const TITLE_BAR_HEIGHT: f32 = 52.0;
 
-#[cfg(target_os = "linux")]
-fn use_native_wayland_frame() -> bool {
-    // Always use the custom title bar on Linux so the in-window controls —
-    // including the dedicated minimize-to-tray (↧) button — are available on
-    // Wayland as well. Previously Wayland fell back to the native frame, which
-    // has no tray button. Set LINUXDO_NATIVE_FRAME=1 to opt back into the
-    // native Wayland frame.
-    std::env::var_os("LINUXDO_NATIVE_FRAME").is_some()
-}
 
-#[cfg(not(target_os = "linux"))]
 fn use_native_wayland_frame() -> bool {
     false
 }
@@ -79,9 +57,6 @@ fn launcher_window_size() -> egui::Vec2 {
 pub fn run(config_path: PathBuf, auto_start: bool) -> Result<()> {
     let native_wayland_frame = use_native_wayland_frame();
     let launcher_size = launcher_window_size();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let restored_window_position: Option<egui::Pos2> = read_saved_window_position(&config_path);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let restored_window_position: Option<egui::Pos2> = None;
     let restored_window_position_available = restored_window_position.is_some();
     let mut viewport = egui::ViewportBuilder::default()
@@ -101,8 +76,6 @@ pub fn run(config_path: PathBuf, auto_start: bool) -> Result<()> {
     let native_options = eframe::NativeOptions {
         renderer: default_renderer(),
         viewport,
-        #[cfg(target_os = "linux")]
-        event_loop_builder: linux_event_loop_builder(),
         persist_window: false,
         ..Default::default()
     };
@@ -126,182 +99,9 @@ fn default_renderer() -> eframe::Renderer {
     eframe::Renderer::Glow
 }
 
-#[cfg(target_os = "linux")]
-fn linux_event_loop_builder() -> Option<eframe::EventLoopBuilderHook> {
-    let has_x11 = std::env::var("DISPLAY")
-        .map(|display| !display.is_empty())
-        .unwrap_or(false);
-    if !has_x11 || std::env::var_os("LINUXDO_WAYLAND").is_some() {
-        return None;
-    }
 
-    Some(Box::new(|event_loop_builder| {
-        use winit::platform::x11::EventLoopBuilderExtX11;
-        event_loop_builder.with_x11();
-    }))
-}
 
-#[cfg(target_os = "linux")]
-pub fn run_tray_shell(config_path: PathBuf, _ready_file: Option<PathBuf>) -> Result<()> {
-    use ksni::blocking::TrayMethods;
 
-    enum LinuxTrayShellCommand {
-        Restore(&'static str),
-        Quit(&'static str),
-    }
-
-    struct LinuxTrayShell {
-        command_tx: mpsc::Sender<LinuxTrayShellCommand>,
-        icon: ksni::Icon,
-    }
-
-    impl LinuxTrayShell {
-        fn send_command(&self, command: LinuxTrayShellCommand) {
-            let _ = self.command_tx.send(command);
-        }
-    }
-
-    impl ksni::Tray for LinuxTrayShell {
-        fn id(&self) -> String {
-            "linuxdo-accelerator-tray-shell".into()
-        }
-
-        fn title(&self) -> String {
-            APP_WINDOW_TITLE.into()
-        }
-
-        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            vec![self.icon.clone()]
-        }
-
-        fn tool_tip(&self) -> ksni::ToolTip {
-            ksni::ToolTip {
-                title: APP_WINDOW_TITLE.into(),
-                icon_pixmap: vec![self.icon.clone()],
-                ..Default::default()
-            }
-        }
-
-        fn activate(&mut self, _x: i32, _y: i32) {
-            self.send_command(LinuxTrayShellCommand::Restore(
-                "tray-shell restore activated",
-            ));
-        }
-
-        fn secondary_activate(&mut self, _x: i32, _y: i32) {
-            self.send_command(LinuxTrayShellCommand::Restore(
-                "tray-shell restore secondary activated",
-            ));
-        }
-
-        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-            use ksni::menu::{MenuItem as KsniMenuItem, StandardItem};
-
-            vec![
-                StandardItem {
-                    label: "打开窗口".into(),
-                    activate: Box::new(|tray: &mut Self| {
-                        tray.send_command(LinuxTrayShellCommand::Restore(
-                            "tray-shell restore menu clicked",
-                        ))
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-                KsniMenuItem::Separator,
-                StandardItem {
-                    label: "退出程序".into(),
-                    activate: Box::new(|tray: &mut Self| {
-                        tray.send_command(LinuxTrayShellCommand::Quit(
-                            "tray-shell quit menu clicked",
-                        ))
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            ]
-        }
-    }
-
-    log_linux_tray_event(&format!(
-        "tray-shell start config={}",
-        config_path.display()
-    ));
-
-    // Single-instance guard: if another tray-shell is already showing an icon,
-    // exit instead of adding a duplicate. Each minimize spawns a tray-shell and
-    // there is otherwise nothing capping how many run at once, so repeated
-    // minimize/restore cycles can leave several live icons (each restoring its
-    // own window). Fail-open: any read/parse failure falls through and shows the
-    // icon, so this can never break minimize-to-tray.
-    let tray_lock_path = std::env::temp_dir().join("linuxdo-accelerator-tray-shell.pid");
-    if let Ok(content) = std::fs::read_to_string(&tray_lock_path) {
-        if let Ok(existing_pid) = content.trim().parse::<u32>() {
-            if existing_pid != std::process::id() && linux_tray_shell_pid_alive(existing_pid) {
-                log_linux_tray_event(&format!(
-                    "another tray-shell (pid {existing_pid}) is already running; exiting to avoid a duplicate icon"
-                ));
-                return Ok(());
-            }
-        }
-    }
-    let _ = std::fs::write(&tray_lock_path, std::process::id().to_string());
-
-    let (command_tx, command_rx) = mpsc::channel();
-    let tray_lease_stop = spawn_ui_lease_heartbeat(config_path.clone());
-    let tray = LinuxTrayShell {
-        command_tx,
-        icon: linux_tray_icon_pixmap(),
-    };
-    let _tray_handle = tray.spawn().context("failed to create Linux tray icon")?;
-    log_linux_tray_event("tray-shell icon visible");
-
-    let restore_error = match command_rx.recv() {
-        Ok(LinuxTrayShellCommand::Restore(source)) => {
-            log_linux_tray_event(source);
-            tray_lease_stop.store(true, Ordering::Relaxed);
-            match spawn_ui_process(&config_path) {
-                Ok(()) => None,
-                Err(error) => {
-                    log_linux_tray_event(&format!("tray-shell restore failed: {error:#}"));
-                    Some(error)
-                }
-            }
-        }
-        Ok(LinuxTrayShellCommand::Quit(source)) => {
-            log_linux_tray_event(source);
-            tray_lease_stop.store(true, Ordering::Relaxed);
-            None
-        }
-        Err(error) => {
-            tray_lease_stop.store(true, Ordering::Relaxed);
-            log_linux_tray_event(&format!("Linux tray command channel closed: {error}"));
-            None
-        }
-    };
-
-    // Drop our single-instance lock, then force the process to exit so the
-    // tray-shell — and its tray icon — actually goes away after the handoff.
-    // ksni's graceful shutdown can block on some desktops, which would otherwise
-    // leave the process alive with a lingering, duplicate icon.
-    let _ = std::fs::remove_file(&tray_lock_path);
-    log_linux_tray_event("tray-shell exit");
-    if let Some(error) = restore_error {
-        return Err(error);
-    }
-    std::process::exit(0)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_tray_shell_pid_alive(pid: u32) -> bool {
-    // Confirm the PID belongs to a live linuxdo-accelerator tray-shell (not a
-    // recycled PID). /proc/<pid>/cmdline holds the NUL-separated argv.
-    std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-        .map(|cmdline| cmdline.contains("linuxdo-accelerator") && cmdline.contains("tray-shell"))
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "windows")]
 pub fn run_tray_shell(config_path: PathBuf, _ready_file: Option<PathBuf>) -> Result<()> {
     use winit::application::ApplicationHandler;
     use winit::event::StartCause;
@@ -324,10 +124,6 @@ pub fn run_tray_shell(config_path: PathBuf, _ready_file: Option<PathBuf>) -> Res
     impl TrayShellApp {
         fn ensure_tray_icon(&mut self, event_loop: &ActiveEventLoop, source: &'static str) {
             if let Err(error) = self.create_tray_icon() {
-                #[cfg(target_os = "macos")]
-                log_macos_tray_event(&format!(
-                    "tray-shell create icon failed at {source}: {error:#}"
-                ));
                 event_loop.exit();
             }
         }
@@ -349,20 +145,13 @@ pub fn run_tray_shell(config_path: PathBuf, _ready_file: Option<PathBuf>) -> Res
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
                 .with_tooltip("Linux.do Accelerator");
-            #[cfg(not(target_os = "macos"))]
             {
                 tray_icon_builder = tray_icon_builder.with_icon(tray_window_icon()?);
-            }
-            #[cfg(target_os = "macos")]
-            {
-                tray_icon_builder = tray_icon_builder.with_title("LDO");
             }
 
             let tray_icon = tray_icon_builder
                 .build()
                 .context("failed to create tray shell icon")?;
-            #[cfg(target_os = "macos")]
-            log_macos_tray_event(&format!("tray-shell icon rect={:?}", tray_icon.rect()));
             self.tray_icon = Some(tray_icon);
             Ok(())
         }
@@ -413,12 +202,6 @@ pub fn run_tray_shell(config_path: PathBuf, _ready_file: Option<PathBuf>) -> Res
     let tray_lease_stop = spawn_ui_lease_heartbeat(config_path.clone());
 
     let mut event_loop_builder = EventLoop::<TrayShellEvent>::with_user_event();
-    #[cfg(target_os = "macos")]
-    {
-        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-
-        event_loop_builder.with_activation_policy(ActivationPolicy::Accessory);
-    }
 
     let event_loop = event_loop_builder
         .build()
@@ -466,592 +249,33 @@ pub fn run_tray_shell(config_path: PathBuf, _ready_file: Option<PathBuf>) -> Res
     result
 }
 
-#[cfg(target_os = "macos")]
-static MACOS_TRAY_CONFIG_PATH: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
-    std::sync::OnceLock::new();
 
-#[cfg(target_os = "macos")]
-static MACOS_TRAY_COMMAND_TX: std::sync::OnceLock<
-    std::sync::Mutex<Option<mpsc::Sender<TrayCommand>>>,
-> = std::sync::OnceLock::new();
 
-#[cfg(target_os = "macos")]
-static MACOS_MAIN_WINDOW_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct MacosNsPoint {
-    x: f64,
-    y: f64,
-}
 
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct MacosNsSize {
-    width: f64,
-    height: f64,
-}
 
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct MacosNsRect {
-    origin: MacosNsPoint,
-    size: MacosNsSize,
-}
 
-#[cfg(target_os = "macos")]
-pub fn run_tray_shell(config_path: PathBuf, ready_file: Option<PathBuf>) -> Result<()> {
-    use objc::runtime::Object;
-    use objc::{class, msg_send, sel, sel_impl};
 
-    let tray_lock = match macos_acquire_tray_shell_lock(ready_file.as_deref())? {
-        Some(lock) => lock,
-        None => return Ok(()),
-    };
-    let heartbeat_config_path = config_path.clone();
-    let config_slot = MACOS_TRAY_CONFIG_PATH.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut slot) = config_slot.lock() {
-        *slot = Some(config_path);
-    }
 
-    let tray_lease_stop = spawn_ui_lease_heartbeat(heartbeat_config_path);
 
-    unsafe {
-        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
-        let _: () = msg_send![app, finishLaunching];
 
-        let status_bar: *mut Object = msg_send![class!(NSStatusBar), systemStatusBar];
-        let status_item = macos_create_status_item(status_bar);
-        if status_item.is_null() {
-            tray_lease_stop.store(true, Ordering::Relaxed);
-            bail!("failed to create macOS status item");
-        }
-        macos_configure_status_item_visibility(status_item);
 
-        let button: *mut Object = msg_send![status_item, button];
-        if button.is_null() {
-            tray_lease_stop.store(true, Ordering::Relaxed);
-            bail!("failed to get macOS status item button");
-        }
 
-        let title = macos_nsstring("");
-        let fallback_title = macos_nsstring("LDO");
-        let tooltip = macos_nsstring("Linux.do Accelerator");
-        let _: () = msg_send![button, setTitle: title];
-        let _: () = msg_send![button, setToolTip: tooltip];
-        let _: () = msg_send![button, setAccessibilityLabel: tooltip];
-        let image = macos_create_status_logo_image();
-        if !image.is_null() {
-            let _: () = msg_send![image, setTemplate: true];
-            let _: () = msg_send![button, setImage: image];
-            let _: () = msg_send![button, setImagePosition: 1isize];
-            let _: () = msg_send![button, setImageScaling: 3usize];
-            log_macos_tray_event("native status item configured template app logo");
-        } else {
-            let _: () = msg_send![button, setTitle: fallback_title];
-            log_macos_tray_event("native status item image unavailable, using compact title=LDO");
-        }
-        let _: () = msg_send![button, setHidden: false];
-        let _: () = msg_send![button, setNeedsDisplay: true];
 
-        let target_class = macos_tray_target_class();
-        let target: *mut Object = msg_send![target_class, new];
-        let _: () = msg_send![button, setTarget: target];
-        let _: () = msg_send![button, setAction: sel!(restore:)];
-        let _: () = msg_send![button, setEnabled: true];
 
-        macos_log_status_item_state(status_item, button);
-        log_macos_tray_event("native status item created compact icon");
-        macos_signal_tray_ready(ready_file.as_deref(), "native status item ready");
-        let _: () = msg_send![app, run];
 
-        tray_lease_stop.store(true, Ordering::Relaxed);
-        let _: () = msg_send![status_bar, removeStatusItem: status_item];
-    }
 
-    drop(tray_lock);
-    log_macos_tray_event("native tray-shell exit");
-    std::process::exit(0)
-}
 
-#[cfg(target_os = "macos")]
-struct MacosTrayShellLock {
-    path: Option<PathBuf>,
-}
 
-#[cfg(target_os = "macos")]
-impl Drop for MacosTrayShellLock {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
 
-#[cfg(target_os = "macos")]
-fn macos_acquire_tray_shell_lock(ready_file: Option<&Path>) -> Result<Option<MacosTrayShellLock>> {
-    use std::io::{ErrorKind, Write as _};
 
-    let lock_path = macos_tray_shell_lock_path();
-    for _ in 0..2 {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                if let Err(error) = writeln!(file, "{}", std::process::id()) {
-                    let _ = fs::remove_file(&lock_path);
-                    log_macos_tray_event(&format!(
-                        "native tray-shell lock write failed, continuing without lock: {error}"
-                    ));
-                    return Ok(Some(MacosTrayShellLock { path: None }));
-                }
-                log_macos_tray_event(&format!(
-                    "native tray-shell lock acquired pid={}",
-                    std::process::id()
-                ));
-                return Ok(Some(MacosTrayShellLock {
-                    path: Some(lock_path),
-                }));
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                if let Some(existing_pid) = macos_live_tray_shell_pid_from_lock(&lock_path) {
-                    log_macos_tray_event(&format!(
-                        "native tray-shell pid {existing_pid} is already running; exiting duplicate helper"
-                    ));
-                    macos_signal_tray_ready(ready_file, "duplicate helper acknowledged");
-                    return Ok(None);
-                }
-                let _ = fs::remove_file(&lock_path);
-            }
-            Err(error) => {
-                log_macos_tray_event(&format!(
-                    "native tray-shell lock unavailable, continuing without lock: {error}"
-                ));
-                return Ok(Some(MacosTrayShellLock { path: None }));
-            }
-        }
-    }
 
-    log_macos_tray_event(
-        "native tray-shell stale lock could not be replaced; continuing without lock",
-    );
-    Ok(Some(MacosTrayShellLock { path: None }))
-}
 
-#[cfg(target_os = "macos")]
-fn macos_existing_tray_shell_pid() -> Option<u32> {
-    let lock_path = macos_tray_shell_lock_path();
-    let pid = macos_live_tray_shell_pid_from_lock(&lock_path);
-    if pid.is_none() {
-        let _ = fs::remove_file(lock_path);
-    }
-    pid
-}
 
-#[cfg(target_os = "macos")]
-fn macos_live_tray_shell_pid_from_lock(path: &Path) -> Option<u32> {
-    let existing_pid = fs::read_to_string(path)
-        .ok()
-        .and_then(|content| content.trim().parse::<u32>().ok())?;
-    if existing_pid != std::process::id() && macos_tray_shell_pid_alive(existing_pid) {
-        Some(existing_pid)
-    } else {
-        None
-    }
-}
 
-#[cfg(target_os = "macos")]
-fn macos_tray_shell_pid_alive(pid: u32) -> bool {
-    let pid_string = pid.to_string();
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-ww", "-p", &pid_string, "-o", "command="])
-        .output();
-    output
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|command| {
-            command.contains("tray-shell")
-                && (command.contains("linuxdo-accelerator")
-                    || command.contains("LinuxdoAcceleratorTray"))
-        })
-        .unwrap_or(false)
-}
 
-#[cfg(target_os = "macos")]
-fn macos_tray_shell_lock_path() -> PathBuf {
-    std::env::temp_dir().join("linuxdo-accelerator-macos-tray-shell.pid")
-}
 
-#[cfg(target_os = "macos")]
-unsafe fn macos_create_status_logo_image() -> *mut objc::runtime::Object {
-    use objc::{class, msg_send, sel, sel_impl};
 
-    let icon = branding::icon_data(64);
-    let width = icon.width as usize;
-    let height = icon.height as usize;
-    let bytes_per_row = width * 4;
-    let color_space_name = unsafe { macos_nsstring("NSDeviceRGBColorSpace") };
-
-    let bitmap_rep: *mut objc::runtime::Object =
-        unsafe { msg_send![class!(NSBitmapImageRep), alloc] };
-    let bitmap_rep: *mut objc::runtime::Object = unsafe {
-        msg_send![
-            bitmap_rep,
-            initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>()
-            pixelsWide: width
-            pixelsHigh: height
-            bitsPerSample: 8usize
-            samplesPerPixel: 4usize
-            hasAlpha: true
-            isPlanar: false
-            colorSpaceName: color_space_name
-            bitmapFormat: 0usize
-            bytesPerRow: bytes_per_row
-            bitsPerPixel: 32usize
-        ]
-    };
-    if bitmap_rep.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let bitmap_data: *mut u8 = unsafe { msg_send![bitmap_rep, bitmapData] };
-    if bitmap_data.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(icon.rgba.as_ptr(), bitmap_data, icon.rgba.len());
-    }
-
-    let image: *mut objc::runtime::Object = unsafe { msg_send![class!(NSImage), alloc] };
-    let image: *mut objc::runtime::Object = unsafe {
-        msg_send![
-            image,
-            initWithSize: MacosNsSize {
-                width: 18.0,
-                height: 18.0,
-            }
-        ]
-    };
-    if image.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let _: () = unsafe { msg_send![image, addRepresentation: bitmap_rep] };
-    let _: () = unsafe {
-        msg_send![
-            image,
-            setSize: MacosNsSize {
-                width: 18.0,
-                height: 18.0,
-            }
-        ]
-    };
-    image
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn macos_nsstring(value: &str) -> *mut objc::runtime::Object {
-    use objc::{class, msg_send, sel, sel_impl};
-
-    let ns_string: *mut objc::runtime::Object = msg_send![class!(NSString), alloc];
-    msg_send![
-        ns_string,
-        initWithBytes: value.as_ptr()
-        length: value.len()
-        encoding: 4usize
-    ]
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn macos_create_status_item(
-    status_bar: *mut objc::runtime::Object,
-) -> *mut objc::runtime::Object {
-    use objc::{msg_send, sel, sel_impl};
-
-    let supports_insert_order: bool = unsafe {
-        msg_send![status_bar, respondsToSelector: sel!(_statusItemWithLength:systemInsertOrder:)]
-    };
-    if supports_insert_order {
-        // New status items are otherwise inserted at the left edge of the
-        // status-item area. On crowded menu bars that can put the item under
-        // the foreground app's menu text. A high system insert order keeps the
-        // tray item with the visible menu extras on the right.
-        let status_item: *mut objc::runtime::Object = unsafe {
-            msg_send![status_bar, _statusItemWithLength: -2.0f64 systemInsertOrder: 10_000isize]
-        };
-        log_macos_tray_event("native status item using systemInsertOrder=10000");
-        return status_item;
-    }
-
-    unsafe { msg_send![status_bar, statusItemWithLength: -2.0f64] }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn macos_configure_status_item_visibility(status_item: *mut objc::runtime::Object) {
-    use objc::{msg_send, sel, sel_impl};
-
-    let autosave_name = unsafe { macos_nsstring("io.linuxdo.accelerator.tray") };
-    let supports_autosave: bool =
-        unsafe { msg_send![status_item, respondsToSelector: sel!(setAutosaveName:)] };
-    if supports_autosave {
-        let _: () = unsafe { msg_send![status_item, setAutosaveName: autosave_name] };
-    }
-
-    let supports_behavior: bool =
-        unsafe { msg_send![status_item, respondsToSelector: sel!(setBehavior:)] };
-    if supports_behavior {
-        // NSStatusItemBehaviorRemovalAllowed. This also makes the autosaved
-        // visible/preferred-position state meaningful to SystemUIServer.
-        let _: () = unsafe { msg_send![status_item, setBehavior: 2usize] };
-    }
-
-    let supports_drop_priority: bool =
-        unsafe { msg_send![status_item, respondsToSelector: sel!(_setDropPriority:)] };
-    if supports_drop_priority {
-        let _: () = unsafe { msg_send![status_item, _setDropPriority: 1_000_000isize] };
-    }
-
-    let supports_overflow_priority: bool =
-        unsafe { msg_send![status_item, respondsToSelector: sel!(_setOverflowSpecifierPriority:)] };
-    if supports_overflow_priority {
-        let _: () =
-            unsafe { msg_send![status_item, _setOverflowSpecifierPriority: 1_000_000isize] };
-    }
-
-    let supports_visible: bool =
-        unsafe { msg_send![status_item, respondsToSelector: sel!(setVisible:)] };
-    if supports_visible {
-        let _: () = unsafe { msg_send![status_item, setVisible: true] };
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn macos_set_status_item_visible(status_item: *mut objc::runtime::Object, visible: bool) {
-    use objc::{msg_send, sel, sel_impl};
-
-    if status_item.is_null() {
-        return;
-    }
-
-    let supports_visible: bool =
-        unsafe { msg_send![status_item, respondsToSelector: sel!(setVisible:)] };
-    if supports_visible {
-        let _: () = unsafe { msg_send![status_item, setVisible: visible] };
-        return;
-    }
-
-    let button: *mut objc::runtime::Object = unsafe { msg_send![status_item, button] };
-    if !button.is_null() {
-        let _: () = unsafe { msg_send![button, setHidden: !visible] };
-        let _: () = unsafe { msg_send![button, setNeedsDisplay: true] };
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_store_tray_command_tx(sender: mpsc::Sender<TrayCommand>) {
-    let slot = MACOS_TRAY_COMMAND_TX.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut slot) = slot.lock() {
-        *slot = Some(sender);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_clear_tray_command_tx() {
-    if let Some(slot) = MACOS_TRAY_COMMAND_TX.get() {
-        if let Ok(mut slot) = slot.lock() {
-            *slot = None;
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_send_tray_command(command: TrayCommand) -> bool {
-    MACOS_TRAY_COMMAND_TX
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|slot| slot.clone()))
-        .is_some_and(|sender| sender.send(command).is_ok())
-}
-
-#[cfg(target_os = "macos")]
-fn build_macos_tray_state(ctx: &egui::Context) -> (Option<TrayState>, Receiver<TrayCommand>) {
-    let (event_tx, event_rx) = mpsc::channel();
-    macos_store_tray_command_tx(event_tx.clone());
-
-    let menu = Menu::new();
-    let show_item = MenuItem::with_id("tray-show", "打开窗口", true, None);
-    let quit_item = MenuItem::with_id("tray-quit", "退出程序", true, None);
-    if menu
-        .append_items(&[&show_item, &PredefinedMenuItem::separator(), &quit_item])
-        .is_err()
-    {
-        macos_clear_tray_command_tx();
-        return (None, event_rx);
-    }
-
-    let tray_icon = match tray_window_icon() {
-        Ok(icon) => TrayIconBuilder::new()
-            .with_id("linuxdo-accelerator-macos-tray")
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip("Linux.do Accelerator")
-            .with_icon(icon)
-            .with_icon_as_template(false)
-            .build()
-            .ok(),
-        Err(_) => None,
-    };
-
-    let Some(tray_icon) = tray_icon else {
-        macos_clear_tray_command_tx();
-        log_macos_tray_event("tray-icon status item creation failed");
-        return (None, event_rx);
-    };
-
-    let _ = tray_icon.set_visible(true);
-
-    let show_id = show_item.id().clone();
-    let quit_id = quit_item.id().clone();
-    let event_tx_click = event_tx.clone();
-    let ctx_menu = ctx.clone();
-    let ctx_tray = ctx.clone();
-
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        if event.id == show_id {
-            let _ = event_tx.send(TrayCommand::Restore);
-            ctx_menu.request_repaint();
-        } else if event.id == quit_id {
-            let _ = event_tx.send(TrayCommand::Quit);
-            ctx_menu.request_repaint();
-        }
-    }));
-
-    TrayIconEvent::set_event_handler(Some(move |event| match event {
-        TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        }
-        | TrayIconEvent::DoubleClick {
-            button: MouseButton::Left,
-            ..
-        } => {
-            let _ = event_tx_click.send(TrayCommand::Restore);
-            ctx_tray.request_repaint();
-        }
-        _ => {}
-    }));
-
-    log_macos_tray_event("tray-icon status item created visible color icon");
-    (
-        Some(TrayState {
-            tray_icon,
-            visible: true,
-        }),
-        event_rx,
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn macos_write_tray_ready_file(path: &Path) -> Result<()> {
-    fs::write(path, format!("ready pid={}\n", std::process::id()))
-        .with_context(|| format!("failed to write macOS tray ready file {}", path.display()))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_signal_tray_ready(path: Option<&Path>, source: &str) {
-    let Some(path) = path else {
-        return;
-    };
-
-    match macos_write_tray_ready_file(path) {
-        Ok(()) => log_macos_tray_event(&format!("{source}: {}", path.display())),
-        Err(error) => log_macos_tray_event(&format!("{source} signal failed: {error:#}")),
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn macos_log_status_item_state(
-    status_item: *mut objc::runtime::Object,
-    button: *mut objc::runtime::Object,
-) {
-    use objc::{msg_send, sel, sel_impl};
-
-    let length: f64 = unsafe { msg_send![status_item, length] };
-    let frame: MacosNsRect = unsafe { msg_send![button, frame] };
-    let hidden: bool = unsafe { msg_send![button, isHidden] };
-    let window: *mut objc::runtime::Object = unsafe { msg_send![button, window] };
-    let window_null = window.is_null();
-    let window_frame = if window_null {
-        "none".to_string()
-    } else {
-        let frame: MacosNsRect = unsafe { msg_send![window, frame] };
-        format!(
-            "({:.1},{:.1},{:.1},{:.1})",
-            frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
-        )
-    };
-
-    log_macos_tray_event(&format!(
-        "native status item state length={length:.1} button_frame=({:.1},{:.1},{:.1},{:.1}) hidden={hidden} window_null={window_null} window_frame={window_frame}",
-        frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
-    ));
-}
-
-#[cfg(target_os = "macos")]
-fn macos_tray_target_class() -> &'static objc::runtime::Class {
-    use objc::declare::ClassDecl;
-    use objc::runtime::{Class, Object, Sel};
-    use objc::{class, sel, sel_impl};
-
-    if let Some(class) = Class::get("LinuxdoAcceleratorTrayTarget") {
-        return class;
-    }
-
-    extern "C" fn restore(_this: &Object, _cmd: Sel, _sender: *mut Object) {
-        macos_restore_from_native_tray();
-    }
-
-    let superclass = class!(NSObject);
-    let mut declaration =
-        ClassDecl::new("LinuxdoAcceleratorTrayTarget", superclass).expect("unique class name");
-    unsafe {
-        declaration.add_method(
-            sel!(restore:),
-            restore as extern "C" fn(&Object, Sel, *mut Object),
-        );
-    }
-    declaration.register()
-}
-
-#[cfg(target_os = "macos")]
-fn macos_restore_from_native_tray() {
-    use objc::{class, msg_send, sel, sel_impl};
-
-    log_macos_tray_event("native status item restore clicked");
-    if macos_send_tray_command(TrayCommand::Restore) {
-        macos_set_activation_policy_regular();
-        macos_restore_app_window();
-        return;
-    }
-
-    if let Some(config_path) = MACOS_TRAY_CONFIG_PATH
-        .get()
-        .and_then(|slot| slot.lock().ok().and_then(|slot| slot.clone()))
-    {
-        let _ = spawn_ui_process(&config_path);
-    }
-
-    unsafe {
-        let app: *mut objc::runtime::Object = msg_send![class!(NSApplication), sharedApplication];
-        let _: () = msg_send![app, terminate: std::ptr::null_mut::<objc::runtime::Object>()];
-    }
-}
 
 struct AcceleratorApp {
     config_path: PathBuf,
@@ -1076,29 +300,13 @@ struct AcceleratorApp {
     logo: egui::TextureHandle,
     autostart_enabled: bool,
     autostart_pending: bool,
-    #[cfg(target_os = "linux")]
-    hidden_to_tray: bool,
-    #[cfg(target_os = "linux")]
-    last_minimized: bool,
-    #[cfg(target_os = "macos")]
-    hidden_to_tray: bool,
-    #[cfg(target_os = "macos")]
-    last_minimized: bool,
-    #[cfg(target_os = "macos")]
+    /// 为 true 时放行窗口关闭请求（托盘菜单"退出程序"、`close_behavior = "exit"`）。
+    allow_close: bool,
+    tray_tooltip: String,
     tray: Option<TrayState>,
-    #[cfg(target_os = "macos")]
     tray_rx: Receiver<TrayCommand>,
-    #[cfg(target_os = "macos")]
-    window_handle: Option<usize>,
-    #[cfg(target_os = "windows")]
-    tray: Option<TrayState>,
-    #[cfg(target_os = "windows")]
-    tray_rx: Receiver<TrayCommand>,
-    #[cfg(target_os = "windows")]
     window_handle: Option<isize>,
-    #[cfg(target_os = "windows")]
     hidden_to_tray: bool,
-    #[cfg(target_os = "windows")]
     last_minimized: bool,
 }
 
@@ -1108,42 +316,18 @@ enum UiPage {
     Details,
 }
 
-#[cfg(target_os = "windows")]
 struct TrayState {
     tray_icon: TrayIcon,
 }
 
-#[cfg(target_os = "macos")]
-struct TrayState {
-    tray_icon: TrayIcon,
-    visible: bool,
-}
 
-#[cfg(target_os = "macos")]
-impl TrayState {
-    fn set_visible(&mut self, visible: bool) {
-        if self.visible == visible {
-            return;
-        }
-        let _ = self.tray_icon.set_visible(visible);
-        self.visible = visible;
-    }
-}
 
-#[cfg(target_os = "macos")]
-impl Drop for TrayState {
-    fn drop(&mut self) {
-        let _ = self.tray_icon.set_visible(false);
-        TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
-        MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
-        macos_clear_tray_command_tx();
-    }
-}
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[derive(Debug, Clone, Copy)]
 enum TrayCommand {
     Restore,
+    Start,
+    Stop,
     Quit,
 }
 
@@ -1173,27 +357,17 @@ impl AcceleratorApp {
         };
         let recent_logs = load_recent_runtime_logs(&config_path);
         let runtime_log_modified_at = runtime_log_file_modified_at(&config_path);
-        #[cfg(target_os = "windows")]
         schedule_windows_shortcut_icon_refresh(&config_path);
         let logo = cc.egui_ctx.load_texture(
             "linuxdo-logo",
             branding::logo_image(96),
             egui::TextureOptions::LINEAR,
         );
-        #[cfg(target_os = "windows")]
         let window_handle = capture_native_window_handle(cc);
-        #[cfg(target_os = "windows")]
         if let Some(hwnd) = window_handle {
             let _ = apply_app_window_icon(hwnd);
         }
-        #[cfg(target_os = "windows")]
         let (tray, tray_rx) = build_windows_tray_state(&cc.egui_ctx, window_handle);
-        #[cfg(target_os = "macos")]
-        let window_handle = capture_macos_window_handle(cc);
-        #[cfg(target_os = "macos")]
-        macos_store_main_window_handle(window_handle);
-        #[cfg(target_os = "macos")]
-        let (tray, tray_rx) = build_macos_tray_state(&cc.egui_ctx);
         Self {
             config_path,
             config,
@@ -1217,29 +391,12 @@ impl AcceleratorApp {
             logo,
             autostart_enabled,
             autostart_pending: auto_start,
-            #[cfg(target_os = "linux")]
-            hidden_to_tray: false,
-            #[cfg(target_os = "linux")]
-            last_minimized: false,
-            #[cfg(target_os = "macos")]
-            hidden_to_tray: false,
-            #[cfg(target_os = "macos")]
-            last_minimized: false,
-            #[cfg(target_os = "macos")]
+            allow_close: false,
+            tray_tooltip: String::new(),
             tray,
-            #[cfg(target_os = "macos")]
             tray_rx,
-            #[cfg(target_os = "macos")]
             window_handle,
-            #[cfg(target_os = "windows")]
-            tray,
-            #[cfg(target_os = "windows")]
-            tray_rx,
-            #[cfg(target_os = "windows")]
-            window_handle,
-            #[cfg(target_os = "windows")]
             hidden_to_tray: false,
-            #[cfg(target_os = "windows")]
             last_minimized: false,
         }
     }
@@ -1900,6 +1057,7 @@ impl AcceleratorApp {
                 columns[1].spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 self.render_config_panel(&mut columns[1]);
                 self.render_autostart_panel(&mut columns[1]);
+                self.render_close_behavior_panel(&mut columns[1]);
                 self.render_project_panel(&mut columns[1]);
                 self.render_tips_panel(&mut columns[1]);
             });
@@ -1909,8 +1067,57 @@ impl AcceleratorApp {
             self.render_scope_panel(ui);
             self.render_config_panel(ui);
             self.render_autostart_panel(ui);
+            self.render_close_behavior_panel(ui);
             self.render_project_panel(ui);
             self.render_tips_panel(ui);
+        }
+    }
+
+    fn render_close_behavior_panel(&mut self, ui: &mut egui::Ui) {
+        panel_frame(
+            egui::Color32::from_rgb(22, 26, 32),
+            egui::Color32::from_rgb(50, 56, 64),
+        )
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("关闭窗口行为")
+                    .font(FontId::proportional(13.0))
+                    .strong()
+                    .color(egui::Color32::from_rgb(243, 179, 74)),
+            );
+            ui.add_space(6.0);
+
+            let mut hide_to_tray = self.config.close_behavior == CloseBehavior::Tray;
+            let toggle = ui.add_enabled(
+                !self.busy,
+                egui::Checkbox::new(&mut hide_to_tray, "关闭窗口时缩到托盘，后台继续加速"),
+            );
+            self.register_drag_blocker(toggle.rect);
+            if toggle.changed() {
+                self.set_close_behavior(if hide_to_tray {
+                    CloseBehavior::Tray
+                } else {
+                    CloseBehavior::Exit
+                });
+            }
+            ui.add_space(4.0);
+            subtle_note(
+                ui,
+                "不勾选时，点窗口的 X / Alt+F4 会直接退出程序并停止加速。托盘菜单里的「退出程序」始终是直接退出。",
+            );
+        });
+    }
+
+    fn set_close_behavior(&mut self, behavior: CloseBehavior) {
+        if self.config.close_behavior == behavior {
+            return;
+        }
+        self.config.close_behavior = behavior;
+        match self.save_current_config() {
+            Ok(()) => self.feedback = format!("关闭窗口行为已设为：{}", behavior.label()),
+            Err(error) => {
+                self.feedback = format!("保存配置失败: {}", format_error_chain(&error));
+            }
         }
     }
 
@@ -1938,12 +1145,8 @@ impl AcceleratorApp {
                 self.set_autostart(enabled);
             }
             ui.add_space(4.0);
-            #[cfg(target_os = "windows")]
             let autostart_note =
                 "勾选后系统登录时会通过计划任务启动本程序窗口并自动请求加速；首次开启或关闭时需要确认一次管理员/UAC 授权，后续开机无需再次确认。";
-            #[cfg(not(target_os = "windows"))]
-            let autostart_note =
-                "勾选后系统登录时会自动拉起本程序并申请权限启动加速；首次启动仍需要在系统弹窗中确认管理员/UAC 授权。";
             subtle_note(
                 ui,
                 autostart_note,
@@ -2384,7 +1587,6 @@ impl AcceleratorApp {
         }
     }
 
-    #[cfg(target_os = "windows")]
     fn minimize_to_tray(&mut self, ctx: &egui::Context) {
         match (&self.tray, self.window_handle) {
             (Some(tray), Some(hwnd)) => {
@@ -2410,81 +1612,51 @@ impl AcceleratorApp {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn minimize_to_tray(&mut self, ctx: &egui::Context) {
-        // Guard against re-entry: once we've handed off to a tray-shell process,
-        // ignore further presses. Otherwise, if the window has not finished
-        // closing yet, each extra click on the ↧ button spawns another tray-shell
-        // (multiple icons, each of which restores its own window).
-        if self.hidden_to_tray {
+
+
+
+
+    /// 拦截窗口关闭请求（标题栏 X、Alt+F4、任务栏关闭）：
+    /// 默认取消关闭并缩到托盘，让加速在后台继续；设置 `close_behavior = "exit"` 时放行。
+    ///
+    /// 此前没有这一步：X 直接退出，而 daemon 是 ui-managed，UI 租约 8 秒后
+    /// watchdog 会把加速关掉，于是"关窗口 = 停加速"（上游 #12 / #17）。
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.allow_close {
             return;
         }
-        self.save_window_position(ctx);
-        match spawn_tray_shell(&self.config_path) {
-            Ok(()) => {
-                self.hidden_to_tray = true;
-                self.last_minimized = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if !close_requested {
+            return;
+        }
+        match self.config.close_behavior {
+            CloseBehavior::Tray => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.minimize_to_tray(ctx);
             }
-            Err(error) => {
-                self.hidden_to_tray = false;
-                self.last_minimized = true;
-                self.feedback = format!("托盘最小化失败，已退回系统最小化: {error}");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                ctx.request_repaint();
-            }
+            CloseBehavior::Exit => {}
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn save_window_position(&self, ctx: &egui::Context) {
-        let position =
-            ctx.input(|input| input.viewport().outer_rect.map(|outer_rect| outer_rect.min));
-        if let Some(position) = position {
-            let _ = write_saved_window_position(&self.config_path, position);
-        }
-    }
 
-    #[cfg(target_os = "macos")]
-    fn minimize_to_tray(&mut self, ctx: &egui::Context) {
-        if self.hidden_to_tray {
+    /// 托盘悬停提示跟随加速状态更新（只在文字变化时写一次）。
+    fn update_tray_tooltip(&mut self) {
+        let state = if self.busy {
+            "处理中…"
+        } else if self.status.running {
+            "加速中"
+        } else {
+            "已停止"
+        };
+        let tooltip = format!("Linux.do Accelerator · {state}");
+        if tooltip == self.tray_tooltip {
             return;
         }
-        self.save_window_position(ctx);
-        if let Some(tray) = &mut self.tray {
-            tray.set_visible(true);
-            log_macos_tray_event("in-process minimize: tray item visible, hiding window");
-            self.hidden_to_tray = true;
-            self.last_minimized = true;
-            macos_set_activation_policy_accessory();
-            if !macos_hide_app_window(self.window_handle) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            }
-            ctx.request_repaint();
-            return;
-        }
-
-        // Fallback for unusual AppKit failures: keep the older helper-based
-        // tray path available even though the normal path is now in-process.
-        match spawn_macos_tray_shell(&self.config_path) {
-            Ok(()) => {
-                self.hidden_to_tray = true;
-                self.last_minimized = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            Err(error) => {
-                self.hidden_to_tray = false;
-                self.last_minimized = true;
-                self.feedback = format!("托盘最小化失败，已退回系统最小化: {error}");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                ctx.request_repaint();
+        if let Some(tray) = &self.tray {
+            if tray.tray_icon.set_tooltip(Some(tooltip.clone())).is_ok() {
+                self.tray_tooltip = tooltip;
             }
         }
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    fn minimize_to_tray(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 
     fn touch_ui_lease(&self) -> Result<()> {
@@ -2498,7 +1670,6 @@ impl AcceleratorApp {
         }
     }
 
-    #[cfg(target_os = "windows")]
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
         self.hidden_to_tray = false;
         self.last_minimized = true;
@@ -2515,34 +1686,26 @@ impl AcceleratorApp {
         ctx.request_repaint();
     }
 
-    #[cfg(target_os = "macos")]
-    fn restore_from_tray(&mut self, ctx: &egui::Context) {
-        self.hidden_to_tray = false;
-        self.last_minimized = true;
-        // The macOS status item is kept resident. Hiding it on restore can make
-        // a later tray minimize unrecoverable if SystemUIServer ignores the
-        // next setVisible(true).
-        log_macos_tray_event("in-process restore: showing window");
-        macos_set_activation_policy_regular();
-        macos_restore_app_window();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
-    }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn poll_tray_events(&mut self, ctx: &egui::Context) {
         while let Ok(command) = self.tray_rx.try_recv() {
             match command {
                 TrayCommand::Restore => self.restore_from_tray(ctx),
+                TrayCommand::Start => {
+                    // 托盘菜单里点启停时先把窗口唤回：隐藏窗口后 eframe 不再出帧，
+                    // 命令要等窗口恢复才会被处理。
+                    self.restore_from_tray(ctx);
+                    self.trigger_action(GuiAction::Start);
+                }
+                TrayCommand::Stop => {
+                    self.restore_from_tray(ctx);
+                    self.trigger_action(GuiAction::Stop);
+                }
                 TrayCommand::Quit => {
-                    #[cfg(target_os = "windows")]
+                    // 放行这次关闭：allow_close 让 handle_close_request 不再拦截。
+                    self.allow_close = true;
                     if let Some(tray) = &self.tray {
                         let _ = tray.tray_icon.set_visible(false);
-                    }
-                    #[cfg(target_os = "macos")]
-                    if let Some(tray) = &mut self.tray {
-                        tray.set_visible(false);
                     }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -2550,7 +1713,6 @@ impl AcceleratorApp {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn sync_minimize_to_tray(&mut self, ctx: &egui::Context) {
         // Native minimize (the `-` button / window manager) now goes to the
         // taskbar/Dock. Only the dedicated tray button hides to the tray, so we
@@ -2645,14 +1807,14 @@ impl AcceleratorApp {
 
 impl eframe::App for AcceleratorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.handle_close_request(ctx);
         {
             self.poll_tray_events(ctx);
         }
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         self.sync_minimize_to_tray(ctx);
 
         self.poll_action();
+        self.update_tray_tooltip();
         self.drag_blockers.clear();
 
         let repaint_interval = self.repaint_interval();
@@ -2796,11 +1958,6 @@ impl GuiAction {
 }
 
 fn execute_action(config_path: &Path, action: GuiAction) -> Result<String> {
-    #[cfg(target_os = "macos")]
-    if matches!(action, GuiAction::Start) {
-        service::prepare_certificate(Some(config_path.to_path_buf()))
-            .with_context(|| "macOS certificate preparation failed")?;
-    }
 
     let before_status = service::status(Some(config_path.to_path_buf())).unwrap_or_default();
     if let Ok(paths) = service::resolve_paths(Some(config_path.to_path_buf())) {
@@ -2813,78 +1970,8 @@ fn execute_action(config_path: &Path, action: GuiAction) -> Result<String> {
     }
 
     // On macOS and Linux, try the privileged helper first (no password needed after initial install).
-    #[cfg(unix)]
-    {
-        use crate::autostart;
-        use crate::helper_ipc;
-
-        let cli_binary = locate_action_binary()?;
-        if !autostart::is_privileged_helper_installed() {
-            autostart::install_privileged_helper(&cli_binary, config_path)
-                .context("failed to install privileged helper")?;
-        } else {
-            // Plist exists but the service might not be loaded (e.g. after reboot).
-            // Ensure the socket exists by loading the daemon if needed.
-            let socket = helper_ipc::socket_path();
-            if !socket.exists() {
-                let _ = autostart::ensure_privileged_helper_running(config_path);
-            }
-        }
-
-        // Wait for the socket to appear (helper may take a moment to start).
-        let socket = helper_ipc::socket_path();
-        if !socket.exists() {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !socket.exists() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(200));
-            }
-        }
-        let request = match action {
-            GuiAction::Start => helper_ipc::HelperRequest::Start {
-                config_path: config_path.to_path_buf(),
-            },
-            GuiAction::Stop => helper_ipc::HelperRequest::Stop {
-                config_path: config_path.to_path_buf(),
-            },
-        };
-
-        match helper_ipc::send_request(&socket, &request) {
-            Ok(resp) if resp.success => {
-                // Fall through to the polling loop below.
-            }
-            Ok(resp) => {
-                if let Ok(paths) = service::resolve_paths(Some(config_path.to_path_buf())) {
-                    let _ = append_runtime_log(
-                        &paths,
-                        "ERROR",
-                        action.subcommand(),
-                        &format!("helper 操作失败：{}", resp.message),
-                    );
-                }
-                bail!("{}", resp.message);
-            }
-            Err(error) => {
-                // Socket communication failed — fall back to platform elevation.
-                if let Ok(paths) = service::resolve_paths(Some(config_path.to_path_buf())) {
-                    let _ = append_runtime_log(
-                        &paths,
-                        "WARN",
-                        action.subcommand(),
-                        &format!("helper socket 连接失败，回退到提权：{error}"),
-                    );
-                }
-                let args = vec![
-                    "--config".to_string(),
-                    config_path.to_string_lossy().into_owned(),
-                    action.subcommand().to_string(),
-                ];
-                run_elevated(&cli_binary, &args)?;
-            }
-        }
-    }
 
     // Non-Unix (Windows): use the existing elevation path.
-    #[cfg(not(unix))]
     {
         let cli_binary = locate_action_binary()?;
         let args = vec![
@@ -3012,133 +2099,13 @@ fn spawn_ui_lease_heartbeat(config_path: PathBuf) -> Arc<AtomicBool> {
     stop
 }
 
-#[cfg(target_os = "linux")]
-fn spawn_tray_shell(config_path: &Path) -> Result<()> {
-    let gui_binary = locate_gui_binary()?;
-    let args = vec![
-        "--config".to_string(),
-        config_path.to_string_lossy().into_owned(),
-        "tray-shell".to_string(),
-    ];
-    #[cfg(target_os = "linux")]
-    log_linux_tray_event(&format!(
-        "spawn tray-shell exe={} config={}",
-        gui_binary.display(),
-        config_path.display()
-    ));
-    spawn_detached(&gui_binary, &args).context("failed to start tray shell")?;
-    Ok(())
-}
 
-#[cfg(target_os = "macos")]
-fn spawn_macos_tray_shell(config_path: &Path) -> Result<()> {
-    let helper_app = macos_tray_helper_app_path()
-        .context("failed to locate LinuxdoAcceleratorTray.app in this application bundle")?;
-    if !helper_app.exists() {
-        bail!("macOS tray helper is missing: {}", helper_app.display());
-    }
-    if let Some(existing_pid) = macos_existing_tray_shell_pid() {
-        log_macos_tray_event(&format!(
-            "macOS tray helper already running pid={existing_pid}; reusing existing tray icon"
-        ));
-        return Ok(());
-    }
 
-    let ready_file = macos_tray_ready_file_path();
-    let _ = fs::remove_file(&ready_file);
-    let open_binary = PathBuf::from("/usr/bin/open");
-    let args = vec![
-        "-n".to_string(),
-        helper_app.to_string_lossy().into_owned(),
-        "--args".to_string(),
-        "--config".to_string(),
-        config_path.to_string_lossy().into_owned(),
-        "--tray-ready-file".to_string(),
-        ready_file.to_string_lossy().into_owned(),
-        "tray-shell".to_string(),
-    ];
-    log_macos_tray_event(&format!(
-        "spawn helper tray app={} config={} ready_file={}",
-        helper_app.display(),
-        config_path.display(),
-        ready_file.display()
-    ));
-    spawn_detached(&open_binary, &args).context("failed to start macOS tray helper")?;
-    wait_for_macos_tray_ready(&ready_file)?;
-    let _ = fs::remove_file(&ready_file);
-    Ok(())
-}
 
-#[cfg(target_os = "macos")]
-fn macos_tray_ready_file_path() -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default();
-    std::env::temp_dir().join(format!(
-        "linuxdo-macos-tray-ready-{}-{timestamp}.txt",
-        std::process::id()
-    ))
-}
 
-#[cfg(target_os = "macos")]
-fn wait_for_macos_tray_ready(path: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if path.exists() {
-            log_macos_tray_event(&format!(
-                "helper tray ready file observed={}",
-                path.display()
-            ));
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-
-    bail!(
-        "macOS tray helper did not become ready within 3 seconds: {}",
-        path.display()
-    )
-}
-
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn spawn_ui_process(config_path: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    if use_native_wayland_frame() {
-        let desktop_launcher = PathBuf::from("/usr/bin/gtk-launch");
-        let args = vec!["linuxdo-accelerator".to_string()];
-        log_linux_tray_event(&format!(
-            "spawn ui via launcher exe={} config={}",
-            desktop_launcher.display(),
-            config_path.display()
-        ));
-        spawn_detached(&desktop_launcher, &args).context("failed to reopen UI")?;
-        return Ok(());
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        let main_app = macos_main_app_bundle_path()
-            .context("failed to locate main macOS application bundle")?;
-        let open_binary = PathBuf::from("/usr/bin/open");
-        let args = vec![
-            "-n".to_string(),
-            main_app.to_string_lossy().into_owned(),
-            "--args".to_string(),
-            "--config".to_string(),
-            config_path.to_string_lossy().into_owned(),
-            "gui".to_string(),
-        ];
-        log_macos_tray_event(&format!(
-            "spawn ui via main app={} config={}",
-            main_app.display(),
-            config_path.display()
-        ));
-        spawn_detached(&open_binary, &args).context("failed to reopen UI")?;
-        return Ok(());
-    }
 
-    #[cfg(not(target_os = "macos"))]
     {
         let gui_binary = locate_gui_binary()?;
         let args = vec![
@@ -3146,59 +2113,14 @@ fn spawn_ui_process(config_path: &Path) -> Result<()> {
             config_path.to_string_lossy().into_owned(),
             "gui".to_string(),
         ];
-        #[cfg(target_os = "linux")]
-        log_linux_tray_event(&format!(
-            "spawn ui exe={} config={}",
-            gui_binary.display(),
-            config_path.display()
-        ));
         spawn_detached(&gui_binary, &args).context("failed to reopen UI")?;
         Ok(())
     }
 }
 
-#[cfg(target_os = "linux")]
-fn log_linux_tray_event(message: &str) {
-    let path = std::env::temp_dir().join("linuxdo-tray.log");
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{message}");
-    }
-}
 
-#[cfg(target_os = "macos")]
-fn log_macos_tray_event(message: &str) {
-    use std::io::Write as _;
 
-    let path = std::env::temp_dir().join("linuxdo-macos-tray.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{message}");
-    }
-}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_saved_window_position(config_path: &Path) -> Option<egui::Pos2> {
-    let window = service::resolve_paths(Some(config_path.to_path_buf()))
-        .ok()
-        .and_then(|paths| state::read_ui_window(&paths).ok().flatten())?;
-    if window.outer_x.is_finite() && window.outer_y.is_finite() {
-        Some(egui::pos2(window.outer_x, window.outer_y))
-    } else {
-        None
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn write_saved_window_position(config_path: &Path, position: egui::Pos2) -> Result<()> {
-    if !position.x.is_finite() || !position.y.is_finite() {
-        return Ok(());
-    }
-    let paths = service::resolve_paths(Some(config_path.to_path_buf()))?;
-    state::write_ui_window(&paths, position.x, position.y)
-}
 
 fn locate_action_binary() -> Result<PathBuf> {
     locate_current_or_sibling_binary(action_binary_name())
@@ -3208,29 +2130,7 @@ fn locate_gui_binary() -> Result<PathBuf> {
     locate_current_or_sibling_binary(gui_binary_name())
 }
 
-#[cfg(target_os = "macos")]
-fn macos_main_app_bundle_path() -> Option<PathBuf> {
-    let current = std::env::current_exe().ok()?;
-    current
-        .ancestors()
-        .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
-        })
-        .last()
-        .map(Path::to_path_buf)
-}
 
-#[cfg(target_os = "macos")]
-fn macos_tray_helper_app_path() -> Option<PathBuf> {
-    Some(
-        macos_main_app_bundle_path()?
-            .join("Contents")
-            .join("Helpers")
-            .join("LinuxdoAcceleratorTray.app"),
-    )
-}
 
 fn locate_current_or_sibling_binary(binary_name: &str) -> Result<PathBuf> {
     let current = std::env::current_exe().context("failed to locate current executable")?;
@@ -3328,26 +2228,11 @@ fn load_system_ui_font() -> Option<(String, Vec<u8>)> {
     None
 }
 
-#[cfg(target_os = "windows")]
 fn preferred_system_font_families() -> &'static [&'static str] {
     &["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]
 }
 
-#[cfg(target_os = "macos")]
-fn preferred_system_font_families() -> &'static [&'static str] {
-    &["PingFang SC", "Hiragino Sans GB"]
-}
 
-#[cfg(target_os = "linux")]
-fn preferred_system_font_families() -> &'static [&'static str] {
-    &[
-        "Noto Sans CJK SC",
-        "Noto Sans SC",
-        "WenQuanYi Micro Hei",
-        "Source Han Sans SC",
-        "Droid Sans Fallback",
-    ]
-}
 
 fn install_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -3731,7 +2616,6 @@ fn about_bullet(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-#[cfg(target_os = "windows")]
 fn build_windows_tray_state(
     ctx: &egui::Context,
     window_handle: Option<isize>,
@@ -3740,9 +2624,18 @@ fn build_windows_tray_state(
 
     let menu = Menu::new();
     let show_item = MenuItem::with_id("tray-show", "打开窗口", true, None);
+    let start_item = MenuItem::with_id("tray-start", "开始加速", true, None);
+    let stop_item = MenuItem::with_id("tray-stop", "停止加速", true, None);
     let quit_item = MenuItem::with_id("tray-quit", "退出程序", true, None);
     if menu
-        .append_items(&[&show_item, &PredefinedMenuItem::separator(), &quit_item])
+        .append_items(&[
+            &show_item,
+            &PredefinedMenuItem::separator(),
+            &start_item,
+            &stop_item,
+            &PredefinedMenuItem::separator(),
+            &quit_item,
+        ])
         .is_err()
     {
         return (None, event_rx);
@@ -3766,6 +2659,8 @@ fn build_windows_tray_state(
     let _ = tray_icon.set_visible(false);
 
     let show_id = show_item.id().clone();
+    let start_id = start_item.id().clone();
+    let stop_id = stop_item.id().clone();
     let quit_id = quit_item.id().clone();
     let event_tx_click = event_tx.clone();
     let ctx_menu = ctx.clone();
@@ -3781,11 +2676,14 @@ fn build_windows_tray_state(
         }
         if event.id == show_id {
             let _ = event_tx.send(TrayCommand::Restore);
-            ctx_menu.request_repaint();
+        } else if event.id == start_id {
+            let _ = event_tx.send(TrayCommand::Start);
+        } else if event.id == stop_id {
+            let _ = event_tx.send(TrayCommand::Stop);
         } else if event.id == quit_id {
             let _ = event_tx.send(TrayCommand::Quit);
-            ctx_menu.request_repaint();
         }
+        ctx_menu.request_repaint();
     }));
 
     TrayIconEvent::set_event_handler(Some(move |event| match event {
@@ -3812,28 +2710,13 @@ fn build_windows_tray_state(
     (Some(TrayState { tray_icon }), event_rx)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn tray_window_icon() -> Result<tray_icon::Icon> {
     let icon = branding::icon_data(64);
     tray_icon::Icon::from_rgba(icon.rgba, icon.width, icon.height)
         .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
-#[cfg(target_os = "linux")]
-fn linux_tray_icon_pixmap() -> ksni::Icon {
-    let icon = branding::icon_data(64);
-    let mut data = icon.rgba;
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.rotate_right(1);
-    }
-    ksni::Icon {
-        width: icon.width as i32,
-        height: icon.height as i32,
-        data,
-    }
-}
 
-#[cfg(target_os = "windows")]
 fn capture_native_window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
@@ -3841,85 +2724,14 @@ fn capture_native_window_handle(cc: &eframe::CreationContext<'_>) -> Option<isiz
     }
 }
 
-#[cfg(target_os = "macos")]
-fn capture_macos_window_handle(cc: &eframe::CreationContext<'_>) -> Option<usize> {
-    use objc::{msg_send, sel, sel_impl};
 
-    match cc.window_handle().ok()?.as_raw() {
-        RawWindowHandle::AppKit(handle) => unsafe {
-            let ns_view = handle.ns_view.as_ptr() as *mut objc::runtime::Object;
-            let ns_window: *mut objc::runtime::Object = msg_send![ns_view, window];
-            (!ns_window.is_null()).then_some(ns_window as usize)
-        },
-        _ => None,
-    }
-}
 
-#[cfg(target_os = "macos")]
-fn macos_store_main_window_handle(window_handle: Option<usize>) {
-    MACOS_MAIN_WINDOW_HANDLE.store(window_handle.unwrap_or_default(), Ordering::Relaxed);
-}
 
-#[cfg(target_os = "macos")]
-fn macos_main_window_ptr(window_handle: Option<usize>) -> *mut objc::runtime::Object {
-    window_handle.unwrap_or_else(|| MACOS_MAIN_WINDOW_HANDLE.load(Ordering::Relaxed))
-        as *mut objc::runtime::Object
-}
 
-#[cfg(target_os = "macos")]
-fn macos_hide_app_window(window_handle: Option<usize>) -> bool {
-    use objc::{msg_send, sel, sel_impl};
 
-    let window = macos_main_window_ptr(window_handle);
-    if window.is_null() {
-        return false;
-    }
 
-    unsafe {
-        let _: () = msg_send![window, orderOut: std::ptr::null_mut::<objc::runtime::Object>()];
-    }
-    true
-}
 
-#[cfg(target_os = "macos")]
-fn macos_restore_app_window() -> bool {
-    use objc::{class, msg_send, sel, sel_impl};
 
-    let window = macos_main_window_ptr(None);
-    unsafe {
-        let app: *mut objc::runtime::Object = msg_send![class!(NSApplication), sharedApplication];
-        let _: () = msg_send![app, activateIgnoringOtherApps: true];
-        if window.is_null() {
-            return false;
-        }
-        let _: () = msg_send![window, deminiaturize: std::ptr::null_mut::<objc::runtime::Object>()];
-        let _: () =
-            msg_send![window, makeKeyAndOrderFront: std::ptr::null_mut::<objc::runtime::Object>()];
-    }
-    true
-}
-
-#[cfg(target_os = "macos")]
-fn macos_set_activation_policy_regular() {
-    macos_set_activation_policy(0);
-}
-
-#[cfg(target_os = "macos")]
-fn macos_set_activation_policy_accessory() {
-    macos_set_activation_policy(1);
-}
-
-#[cfg(target_os = "macos")]
-fn macos_set_activation_policy(policy: isize) {
-    use objc::{class, msg_send, sel, sel_impl};
-
-    unsafe {
-        let app: *mut objc::runtime::Object = msg_send![class!(NSApplication), sharedApplication];
-        let _: bool = msg_send![app, setActivationPolicy: policy];
-    }
-}
-
-#[cfg(target_os = "windows")]
 fn schedule_windows_shortcut_icon_refresh(config_path: &Path) {
     let result = (|| -> Result<()> {
         let current_exe = std::env::current_exe().context("failed to locate current executable")?;
@@ -3943,7 +2755,3 @@ fn schedule_windows_shortcut_icon_refresh(config_path: &Path) {
 
     let _ = result;
 }
-
-#[cfg(not(target_os = "windows"))]
-#[allow(dead_code)]
-fn schedule_windows_shortcut_icon_refresh(_config_path: &Path) {}

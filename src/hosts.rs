@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -14,16 +15,10 @@ const START_MARKER: &str = "# >>> linuxdo-accelerator >>>";
 const END_MARKER: &str = "# <<< linuxdo-accelerator <<<";
 
 pub fn apply_hosts(config: &AppConfig, paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return apply_android_hosts(config, paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
         let backup_baseline = backup_baseline_content(&original);
         ensure_hosts_backup(paths, &path, &backup_baseline)?;
         let content = render_managed_hosts(&original, config);
@@ -40,32 +35,27 @@ pub fn apply_hosts(config: &AppConfig, paths: &AppPaths) -> Result<()> {
 }
 
 pub fn hosts_are_applied(config: &AppConfig) -> Result<bool> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = config;
-        return Ok(true);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        // 只读检查不做写操作：hosts 缺失时按“未应用”处理，等开始加速时再重建。
+        let original = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == ErrorKind::NotFound => windows_hosts_template(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read hosts file {}", path.display()));
+            }
+        };
         Ok(render_managed_hosts(&original, config) == original)
     }
 }
 
 pub fn remove_hosts(_paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return remove_android_hosts(_paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
         let stripped = strip_managed_block(&original);
 
         if stripped == original {
@@ -79,32 +69,20 @@ pub fn remove_hosts(_paths: &AppPaths) -> Result<()> {
 }
 
 pub fn backup_hosts_file(paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return backup_android_hosts(paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
         let backup_baseline = backup_baseline_content(&original);
         ensure_hosts_backup(paths, &path, &backup_baseline)
     }
 }
 
 pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return restore_android_hosts(paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
 
         // 完整恢复会覆盖当前 hosts，因此使用首次备份作为明确回滚点。
         restore_hosts_from_backup(paths, &path, &original)?;
@@ -113,19 +91,59 @@ pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
 }
 
 pub fn validate_hosts_backup_file(paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = paths;
-        return Ok(());
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         validate_hosts_backup(paths, &hosts_path())
     }
 }
 
-#[cfg(not(target_os = "android"))]
+/// 读取 hosts；文件不存在时用系统默认模板重建（上游 #16）。
+///
+/// Windows 的 `etc\hosts` 可能被优化/清理工具删掉，之后的写入、备份、
+/// `snapshot_file_attributes` 都会因 `os error 2` 失败。这里先按微软默认模板
+/// 建回文件，再交给原有流程。
+fn read_hosts_for_update(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let template = windows_hosts_template();
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            fs::write(path, &template)
+                .with_context(|| format!("failed to recreate hosts file {}", path.display()))?;
+            Ok(template)
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to read hosts file {}", path.display())),
+    }
+}
+
+/// 微软默认 hosts 内容（用于文件被删除后的重建）。
+fn windows_hosts_template() -> String {
+    [
+        "# Copyright (c) 1993-2009 Microsoft Corp.",
+        "#",
+        "# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.",
+        "#",
+        "# This file contains the mappings of IP addresses to host names. Each",
+        "# entry should be kept on an individual line. The IP address should",
+        "# be placed in the first column followed by the corresponding host name.",
+        "# The IP address and the host name should be separated by at least one",
+        "# space.",
+        "#",
+        "# Additionally, comments (such as these) may be inserted on individual",
+        "# lines or following the machine name denoted by a '#' symbol.",
+        "#",
+        "# localhost name resolution is handled within DNS itself.",
+        "#\t127.0.0.1       localhost",
+        "#\t::1             localhost",
+        "",
+    ]
+    .join("\r\n")
+}
+
 fn render_managed_hosts(original: &str, config: &AppConfig) -> String {
     let newline = detect_newline(original);
     let managed_hosts = config
@@ -155,7 +173,6 @@ fn render_managed_hosts(original: &str, config: &AppConfig) -> String {
     content
 }
 
-#[cfg(not(target_os = "android"))]
 fn strip_conflicting_host_entries(content: &str, managed_hosts: &HashSet<String>) -> String {
     if managed_hosts.is_empty() {
         return content.to_string();
@@ -206,62 +223,15 @@ fn strip_conflicting_host_entries(content: &str, managed_hosts: &HashSet<String>
     output.join(newline)
 }
 
-#[cfg(not(target_os = "android"))]
 fn backup_baseline_content(original: &str) -> String {
     strip_managed_block(original)
 }
 
-#[cfg(target_os = "android")]
-fn apply_android_hosts(_config: &AppConfig, paths: &AppPaths) -> Result<()> {
-    let marker_path = android_hosts_marker_path(paths);
-    if let Some(parent) = marker_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    fs::write(
-        &marker_path,
-        "android uses internal dns_hosts overrides; system hosts is not touched\n",
-    )
-    .with_context(|| format!("failed to write {}", marker_path.display()))?;
-    Ok(())
-}
 
-#[cfg(target_os = "android")]
-fn remove_android_hosts(paths: &AppPaths) -> Result<()> {
-    let marker_path = android_hosts_marker_path(paths);
-    if marker_path.exists() {
-        fs::remove_file(&marker_path)
-            .with_context(|| format!("failed to remove {}", marker_path.display()))?;
-    }
-    Ok(())
-}
 
-#[cfg(target_os = "android")]
-fn backup_android_hosts(paths: &AppPaths) -> Result<()> {
-    fs::write(
-        &paths.hosts_backup_path,
-        "android uses internal dns_hosts overrides; no system hosts backup is required\n",
-    )
-    .with_context(|| format!("failed to write {}", paths.hosts_backup_path.display()))?;
-    fs::write(
-        &paths.hosts_backup_meta_path,
-        "{\"android\":true,\"mode\":\"dns_hosts_override\"}\n",
-    )
-    .with_context(|| format!("failed to write {}", paths.hosts_backup_meta_path.display()))?;
-    Ok(())
-}
 
-#[cfg(target_os = "android")]
-fn restore_android_hosts(paths: &AppPaths) -> Result<()> {
-    remove_android_hosts(paths)
-}
 
-#[cfg(target_os = "android")]
-fn android_hosts_marker_path(paths: &AppPaths) -> PathBuf {
-    paths.runtime_dir.join("android-dns-hosts.txt")
-}
 
-#[cfg(not(target_os = "android"))]
 fn detect_newline(content: &str) -> &'static str {
     if content.contains("\r\n") {
         "\r\n"
@@ -270,7 +240,6 @@ fn detect_newline(content: &str) -> &'static str {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn strip_managed_block(content: &str) -> String {
     let newline = if content.contains("\r\n") {
         "\r\n"
@@ -300,7 +269,6 @@ fn strip_managed_block(content: &str) -> String {
     output.join(newline)
 }
 
-#[cfg(not(target_os = "android"))]
 fn hosts_path() -> PathBuf {
     if cfg!(target_os = "windows") {
         PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
@@ -309,20 +277,12 @@ fn hosts_path() -> PathBuf {
     }
 }
 
-#[cfg(target_os = "android")]
-fn hosts_path() -> PathBuf {
-    if cfg!(target_os = "android") {
-        PathBuf::from("/system/etc/hosts")
-    } else {
-        unreachable!()
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::{
         backup_baseline_content, render_managed_hosts, strip_conflicting_host_entries,
-        strip_managed_block,
+        read_hosts_for_update, strip_managed_block, windows_hosts_template,
     };
     use crate::config::AppConfig;
     use std::collections::HashSet;
@@ -396,6 +356,23 @@ mod tests {
 
         let backup = backup_baseline_content(&content);
         assert_eq!(backup, "127.0.0.1 localhost\n1.1.1.1 example.com");
+    }
+
+    /// 上游 #16：hosts 文件被删掉后，写入流程应自动按默认模板重建它。
+    #[test]
+    fn read_hosts_for_update_recreates_missing_file() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("linuxdo-hosts-recreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("hosts");
+        assert!(!path.exists());
+
+        let content = read_hosts_for_update(&path).unwrap();
+
+        assert!(path.exists());
+        assert_eq!(content, windows_hosts_template());
+        assert!(content.contains("127.0.0.1") && content.contains("localhost"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -77,3 +77,8 @@ certificate_domains = [
 
 ca_common_name = "Linux.do Accelerator Root CA"
 server_common_name = "linux.do"
+
+# 点击窗口关闭按钮（X / Alt+F4 / 任务栏关闭）时的行为：
+#   "tray" = 缩到托盘，后台继续加速（默认）
+#   "exit" = 直接退出程序
+close_behavior = "tray"

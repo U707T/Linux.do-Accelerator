@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.0.1-rc.1
+
+- 修复全新安装时 `migrate_config_if_needed` 在配置文件不存在时仍尝试备份，导致 `os error 2` 并静默退出的问题（上游 #18 / #20 / #26）。
+- 修复便携版（hash 命名 exe）提示 `failed to locate CLI binary` 的问题；现在当前可执行文件即可作为 CLI 二进制（上游 #21）。
+- 窗口关闭按钮（X / Alt+F4 / 任务栏关闭）默认改为缩到托盘，加速在后台继续；设置中可改回直接退出。新增 `close_behavior` 配置项（上游 #12 / #17）。
+- 托盘菜单新增“开始加速 / 停止加速”，悬停提示显示当前加速状态。
+- 启动失败时会弹出系统错误框，并将错误写入 `operations.log`；端口绑定失败时附带占用端口的进程名与 PID（上游 #1 / #9 / #10 / #14）。
+- 修复上游 main 在 Windows 上因缺少非 Unix 版 `unix_process_is_ours` 而无法编译的问题。
+- 平台收窄：只维护 Windows 版；Linux / macOS / Android 代码、打包与脚本归档到 `archived/`，CI 与 Release 只构建 Windows。
+- README 补充 FAQ，说明 hosts / 回环反代架构的已知限制。
+- 升级配置时不再整份重置为默认值：先备份到 `.bak`，能解析的配置保留用户设置、只刷新版本标记；只有损坏到无法解析才退回默认（上游 #5）。
+- `hosts` 文件被删除（`os error 2`）时按微软默认模板自动重建，不再直接失败（上游 #16）。
+- DoH 端点失败后冷却 60 秒避免重复踩坑；`type=HTTPS` 返回 400/404/405 时给出“该 DoH 可能不支持 HTTPS RR / ECH”的明确提示（上游 #6）。
+- 并发 DoH 查询按 (host, record_type) 去重；DoH 缓存与解析缓存加上限（512 条）并淘汰最早过期项。
+- 上游响应命中 Cloudflare 质询特征（`cf-mitigated: challenge`，或 403/429/503 + HTML + cf-ray）时记录 `cf challenge detected` 诊断日志（配合上游 #26 排查）。
+- 上游建连加入 Happy Eyeballs 风格的 TCP 竞速：前两个候选地址并行建连、谁先连上先用谁，随后只发一次请求（避免重复提交 POST）。
+- 新增 `probe-doh` 子命令：逐个探测配置中的 DoH 端点是否支持 DoH JSON API / HTTPS RR，帮助判断 ECH 不可用的原因；HTTP 400/404/405 的提示文案也明确区分了“不支持 JSON API”和“不支持 HTTPS RR”。
+
 ## v0.1.15
 
 - 标题栏新增独立的“最小化到托盘”按钮（位于 `-` 与 `X` 左侧），Windows / Linux / macOS 三端均支持。点击后窗口隐藏到系统托盘（不再占用任务栏），单击托盘图标或托盘菜单“打开窗口”即可恢复。原有的 `-` 按钮恢复为常规的“最小化到任务栏/Dock”，不再自动进入托盘。

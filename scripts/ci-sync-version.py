@@ -37,16 +37,6 @@ def main() -> int:
         raise SystemExit(f"unsupported release version format: {package_version}")
 
     major, minor, patch = (int(part) for part in match.groups())
-    build_serial_raw = (os.environ.get("ANDROID_VERSION_SERIAL") or "").strip()
-    if build_serial_raw:
-        build_serial = int(build_serial_raw)
-        if build_serial < 0 or build_serial > 9999:
-            raise SystemExit("ANDROID_VERSION_SERIAL must be between 0 and 9999")
-        android_version_code = (
-            (major * 100_000_000) + (minor * 1_000_000) + (patch * 10_000) + build_serial
-        )
-    else:
-        android_version_code = (major * 1_000_000) + (minor * 1_000) + patch
 
     repo_root = pathlib.Path(
         os.environ.get("REPO_ROOT", pathlib.Path(__file__).resolve().parents[1])
@@ -62,27 +52,15 @@ def main() -> int:
         r'(^\[\[package\]\]\nname = "linuxdo-accelerator"\nversion = ")[^"]+(")',
         rf'\g<1>{package_version}\2',
     )
-    replace_once(
-        repo_root / "android/app/build.gradle.kts",
-        r'^(\s*versionCode\s*=\s*)\d+$',
-        rf"\g<1>{android_version_code}",
-    )
-    replace_once(
-        repo_root / "android/app/build.gradle.kts",
-        r'^(\s*versionName\s*=\s*")[^"]+(")$',
-        rf'\g<1>{package_version}\2',
-    )
 
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as handle:
             handle.write(f"release_tag={raw_tag}\n")
             handle.write(f"package_version={package_version}\n")
-            handle.write(f"android_version_code={android_version_code}\n")
 
     print(f"release tag: {raw_tag or '(not set)'}")
     print(f"package version: {package_version}")
-    print(f"android versionCode: {android_version_code}")
     return 0
 
 

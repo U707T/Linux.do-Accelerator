@@ -25,7 +25,7 @@ use rustls::crypto::{aws_lc_rs, ring};
 use rustls::pki_types::{EchConfigListBytes, ServerName};
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -47,6 +47,11 @@ struct AppState {
     upstream_tls_connector: TlsConnector,
     resolve_cache: RwLock<HashMap<ResolveCacheKey, CachedResolvedUpstream>>,
     doh_cache: RwLock<HashMap<DohCacheKey, CachedDohAnswers>>,
+    /// 最近失败的 DoH 端点 -> 冷却到期时间。失败的端点短期内跳过，避免每个
+    /// 请求都先撞一遍坏端点（例如不支持 HTTPS RR 的 DoH，见上游 #6）。
+    doh_endpoint_cooldown: RwLock<HashMap<String, Instant>>,
+    /// 同一个 (host, record_type) 的并发 DoH 查询共享一把锁，避免重复请求。
+    doh_inflight: RwLock<HashMap<DohCacheKey, Arc<AsyncMutex<()>>>>,
     preferred_upstream_addr: RwLock<HashMap<ResolveCacheKey, SocketAddr>>,
     upstream_h2_pool: RwLock<HashMap<H2PoolKey, client_http2::SendRequest<Full<Bytes>>>>,
 }
@@ -120,6 +125,9 @@ const FALLBACK_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(300);
 const DOH_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const DOH_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const DOH_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(60);
+const DOH_CACHE_MAX_ENTRIES: usize = 512;
+const RESOLVE_CACHE_MAX_ENTRIES: usize = 512;
 
 pub async fn run_proxy(
     config: AppConfig,
@@ -149,6 +157,8 @@ pub async fn run_proxy(
         upstream_tls_connector: TlsConnector::from(Arc::new(upstream_tls_config)),
         resolve_cache: RwLock::new(HashMap::new()),
         doh_cache: RwLock::new(HashMap::new()),
+        doh_endpoint_cooldown: RwLock::new(HashMap::new()),
+        doh_inflight: RwLock::new(HashMap::new()),
         preferred_upstream_addr: RwLock::new(HashMap::new()),
         upstream_h2_pool: RwLock::new(HashMap::new()),
     });
@@ -170,7 +180,13 @@ async fn run_http_redirect(
     let address = format!("{}:{}", state.config.listen_host, state.config.http_port);
     let listener = TcpListener::bind(&address)
         .await
-        .with_context(|| format!("failed to bind HTTP listener on {address}"))?;
+        .with_context(|| {
+            bind_error_context(
+                "failed to bind HTTP listener",
+                &address,
+                state.config.http_port,
+            )
+        })?;
 
     println!("http redirect listening on http://{address}");
 
@@ -223,7 +239,13 @@ async fn run_https_proxy(
     let address = format!("{}:{}", state.config.listen_host, state.config.https_port);
     let listener = TcpListener::bind(&address)
         .await
-        .with_context(|| format!("failed to bind HTTPS listener on {address}"))?;
+        .with_context(|| {
+            bind_error_context(
+                "failed to bind HTTPS listener",
+                &address,
+                state.config.https_port,
+            )
+        })?;
 
     println!("https proxy listening on https://{address}");
 
@@ -402,24 +424,77 @@ async fn dispatch_upstream_request(
         .ok_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 未提供可用的 ECH 配置"))?;
 
     let mut last_error = None;
+    let mut attempted: Vec<SocketAddr> = Vec::new();
+
+    // Happy Eyeballs 简化版：先对前两个候选地址做 TCP 连接竞速，谁先连上用谁。
+    // 只竞速连接，HTTP 请求仍然只发送一次，避免对 POST 等非幂等请求重复提交。
+    if upstream.addrs.len() >= 2 {
+        let first = upstream.addrs[0];
+        let second = upstream.addrs[1];
+        match race_tcp_connect(first, second).await {
+            Some((addr, tcp)) => {
+                log_upstream_attempt(
+                    state,
+                    request_host,
+                    path_and_query,
+                    upstream_scheme,
+                    &upstream,
+                    addr,
+                    true,
+                );
+                attempted.push(addr);
+                match send_once_with_tcp(
+                    state,
+                    upstream_scheme,
+                    request_host,
+                    None,
+                    Some(ech_config.clone()),
+                    addr,
+                    tcp,
+                    method.clone(),
+                    headers.clone(),
+                    body.clone(),
+                    path_and_query,
+                )
+                .await
+                {
+                    Ok(response) => {
+                        return Ok(finish_upstream_success(
+                            state,
+                            request_host,
+                            upstream_port,
+                            path_and_query,
+                            addr,
+                            response,
+                        )
+                        .await);
+                    }
+                    Err(error) => {
+                        log_upstream_failure(state, request_host, path_and_query, addr, &error);
+                        last_error = Some(error);
+                    }
+                }
+            }
+            None => {
+                // 两个地址都连不上，跳过它们（避免重复等待超时），继续尝试其余地址。
+                attempted.push(first);
+                attempted.push(second);
+            }
+        }
+    }
+
     for addr in upstream.addrs.iter().copied() {
-        log_upstream_debug(
+        if attempted.contains(&addr) {
+            continue;
+        }
+        log_upstream_attempt(
             state,
             request_host,
             path_and_query,
-            &format!(
-                "attempt addr={addr} scheme={upstream_scheme} ech={} edge_node={}",
-                if upstream.ech_config.is_some() {
-                    "yes"
-                } else {
-                    "no"
-                },
-                state
-                    .config
-                    .edge_node_override()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or("-")
-            ),
+            upstream_scheme,
+            &upstream,
+            addr,
+            false,
         );
         match send_once(
             state,
@@ -436,39 +511,18 @@ async fn dispatch_upstream_request(
         .await
         {
             Ok(response) => {
-                remember_successful_upstream(state, request_host, upstream_port, addr).await;
-                let status = response.response.status();
-                let cf_ray = response
-                    .response
-                    .headers()
-                    .get("cf-ray")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("-");
-                let content_type = response
-                    .response
-                    .headers()
-                    .get("content-type")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("-");
-                log_upstream_debug(
+                return Ok(finish_upstream_success(
                     state,
                     request_host,
+                    upstream_port,
                     path_and_query,
-                    &format!(
-                        "success addr={addr} protocol={} status={} cf-ray={} content-type={}",
-                        response.negotiated_protocol, status, cf_ray, content_type
-                    ),
-                );
-                return Ok(response);
+                    addr,
+                    response,
+                )
+                .await);
             }
             Err(error) => {
-                log_upstream_debug(
-                    state,
-                    request_host,
-                    path_and_query,
-                    &format!("failure addr={addr} error={error:#}"),
-                );
-                eprintln!("ech upstream attempt failed for {request_host} via {addr}: {error:#}");
+                log_upstream_failure(state, request_host, path_and_query, addr, &error);
                 last_error = Some(error);
             }
         }
@@ -476,6 +530,95 @@ async fn dispatch_upstream_request(
 
     Err(last_error
         .unwrap_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 所有上游地址都握手失败")))
+}
+
+fn log_upstream_attempt(
+    state: &AppState,
+    request_host: &str,
+    path_and_query: &str,
+    upstream_scheme: &str,
+    upstream: &ResolvedUpstream,
+    addr: SocketAddr,
+    raced: bool,
+) {
+    log_upstream_debug(
+        state,
+        request_host,
+        path_and_query,
+        &format!(
+            "attempt addr={addr} scheme={upstream_scheme} ech={} edge_node={}{}",
+            if upstream.ech_config.is_some() {
+                "yes"
+            } else {
+                "no"
+            },
+            state
+                .config
+                .edge_node_override()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("-"),
+            if raced { " (tcp race)" } else { "" }
+        ),
+    );
+}
+
+fn log_upstream_failure(
+    state: &AppState,
+    request_host: &str,
+    path_and_query: &str,
+    addr: SocketAddr,
+    error: &anyhow::Error,
+) {
+    log_upstream_debug(
+        state,
+        request_host,
+        path_and_query,
+        &format!("failure addr={addr} error={error:#}"),
+    );
+    eprintln!("ech upstream attempt failed for {request_host} via {addr}: {error:#}");
+}
+
+async fn finish_upstream_success(
+    state: &AppState,
+    request_host: &str,
+    upstream_port: u16,
+    path_and_query: &str,
+    addr: SocketAddr,
+    response: UpstreamResponse,
+) -> UpstreamResponse {
+    remember_successful_upstream(state, request_host, upstream_port, addr).await;
+    let status = response.response.status();
+    let cf_ray = response
+        .response
+        .headers()
+        .get("cf-ray")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    let content_type = response
+        .response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    log_upstream_debug(
+        state,
+        request_host,
+        path_and_query,
+        &format!(
+            "success addr={addr} protocol={} status={} cf-ray={} content-type={}",
+            response.negotiated_protocol, status, cf_ray, content_type
+        ),
+    );
+    if let Some(detail) = describe_cf_challenge(status, response.response.headers()) {
+        let message = format!(
+            "cf challenge detected: {detail} status={status} cf-ray={cf_ray} content-type={content_type}"
+        );
+        log_upstream_debug(state, request_host, path_and_query, &message);
+        eprintln!(
+            "upstream {request_host} {message}（上游 #26：若浏览器卡在验证循环，请附 operations.log 中这一行）"
+        );
+    }
+    response
 }
 
 async fn send_once(
@@ -490,12 +633,42 @@ async fn send_once(
     body: Bytes,
     path_and_query: &str,
 ) -> Result<UpstreamResponse> {
+    let tcp = connect_tcp(addr).await?;
+    send_once_with_tcp(
+        state,
+        upstream_scheme,
+        request_host,
+        outer_sni,
+        ech_config,
+        addr,
+        tcp,
+        method,
+        headers,
+        body,
+        path_and_query,
+    )
+    .await
+}
+
+/// 在一条已建立（或竞速胜出）的 TCP 连接上完成上游请求。
+async fn send_once_with_tcp(
+    state: &AppState,
+    upstream_scheme: &str,
+    request_host: &str,
+    outer_sni: Option<&str>,
+    ech_config: Option<EchConfig>,
+    addr: SocketAddr,
+    tcp: tokio::net::TcpStream,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    path_and_query: &str,
+) -> Result<UpstreamResponse> {
     if upstream_scheme.eq_ignore_ascii_case("http") {
         let request =
             build_upstream_request(request_host, method, headers, body, path_and_query)?;
-        let stream = connect_tcp(addr).await?;
         return Ok(UpstreamResponse {
-            response: send_over_io(TokioIo::new(stream), request).await?,
+            response: send_over_io(TokioIo::new(tcp), request).await?,
             negotiated_protocol: "http/1.1",
         });
     }
@@ -530,7 +703,7 @@ async fn send_once(
         }
     }
 
-    let tls_stream = connect_tls(state, request_host, outer_sni, ech_config, addr).await?;
+    let tls_stream = connect_tls(state, request_host, outer_sni, ech_config, tcp, addr).await?;
     let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
     let request = build_upstream_request(request_host, method, headers, body, path_and_query)?;
 
@@ -627,10 +800,9 @@ async fn connect_tls(
     request_host: &str,
     outer_sni: Option<&str>,
     ech_config: Option<EchConfig>,
+    tcp: tokio::net::TcpStream,
     addr: SocketAddr,
 ) -> Result<TlsStream<tokio::net::TcpStream>> {
-    let tcp = connect_tcp(addr).await?;
-
     let connector = if let Some(ech_config) = ech_config {
         let provider = aws_lc_rs::default_provider();
         let mut tls_config = ClientConfig::builder_with_provider(provider.into())
@@ -651,6 +823,37 @@ async fn connect_tls(
         .connect(server_name, tcp)
         .await
         .with_context(|| format!("failed TLS handshake with upstream {addr}"))
+}
+
+/// 对两个候选地址做 TCP 连接竞速：谁先连上就返回谁，另一个连接在返回时被丢弃。
+/// 只竞速到 TCP 握手为止；TLS 与 HTTP 请求仍基于胜出连接只走一次。
+async fn race_tcp_connect(
+    first: SocketAddr,
+    second: SocketAddr,
+) -> Option<(SocketAddr, tokio::net::TcpStream)> {
+    let first_future = connect_tcp(first);
+    let second_future = connect_tcp(second);
+    tokio::pin!(first_future);
+    tokio::pin!(second_future);
+    let mut first_done = false;
+    let mut second_done = false;
+    loop {
+        tokio::select! {
+            result = &mut first_future, if !first_done => {
+                first_done = true;
+                if let Ok(stream) = result {
+                    return Some((first, stream));
+                }
+            }
+            result = &mut second_future, if !second_done => {
+                second_done = true;
+                if let Ok(stream) = result {
+                    return Some((second, stream));
+                }
+            }
+            else => return None,
+        }
+    }
 }
 
 async fn connect_tcp(addr: SocketAddr) -> Result<tokio::net::TcpStream> {
@@ -916,19 +1119,72 @@ async fn doh_query(state: &AppState, host: &str, record_type: &str) -> Result<Ve
         return Ok(cached);
     }
 
+    // 并发去重：同一 (host, record_type) 的查询在同一把异步锁上串行化，
+    // 后来的请求拿到锁后先复查缓存，避免重复打 DoH。
+    let lock = {
+        let mut inflight = state.doh_inflight.write().await;
+        inflight
+            .entry(cache_key.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    };
+    let result = {
+        let _guard = lock.lock().await;
+        match read_cached_doh_answers(state, &cache_key).await {
+            Some(cached) => Ok(cached),
+            None => doh_query_network(state, host, record_type, cache_key.clone()).await,
+        }
+    };
+    {
+        let mut inflight = state.doh_inflight.write().await;
+        // 只剩 map 与当前变量两个引用时说明没有等待者，可以清理。
+        if Arc::strong_count(&lock) == 2 {
+            inflight.remove(&cache_key);
+        }
+    }
+    result
+}
+
+async fn doh_query_network(
+    state: &AppState,
+    host: &str,
+    record_type: &str,
+    cache_key: DohCacheKey,
+) -> Result<Vec<DohAnswer>> {
     if state.config.doh_endpoints.is_empty() {
         anyhow::bail!("DoH 不可用，请在配置中自行更换 DoH：未配置 DoH 端点");
     }
 
+    let now = Instant::now();
+    let cooldown_snapshot = state.doh_endpoint_cooldown.read().await.clone();
     let mut last_error = None;
     for endpoint in &state.config.doh_endpoints {
+        if cooldown_snapshot
+            .get(endpoint)
+            .is_some_and(|until| *until > now)
+        {
+            eprintln!(
+                "DoH query {record_type} {host} skipping {endpoint} (failed recently, cooling down)"
+            );
+            last_error = Some(anyhow::anyhow!(
+                "DoH 不可用，请在配置中自行更换 DoH：{endpoint}: 最近查询失败，{} 秒内暂时跳过",
+                DOH_ENDPOINT_COOLDOWN.as_secs()
+            ));
+            continue;
+        }
         match doh_query_once(&state.doh_client, endpoint, host, record_type).await {
             Ok(answers) => {
+                state.doh_endpoint_cooldown.write().await.remove(endpoint);
                 write_cached_doh_answers(state, cache_key, answers.clone()).await;
                 return Ok(answers);
             }
             Err(error) => {
                 eprintln!("DoH query {record_type} {host} via {endpoint} failed: {error:#}");
+                state
+                    .doh_endpoint_cooldown
+                    .write()
+                    .await
+                    .insert(endpoint.clone(), Instant::now() + DOH_ENDPOINT_COOLDOWN);
                 last_error = Some(anyhow::anyhow!(
                     "DoH 不可用，请在配置中自行更换 DoH：{endpoint}: {error:#}"
                 ));
@@ -987,14 +1243,26 @@ async fn write_cached_upstream(
         return;
     }
     let mut cache = state.resolve_cache.write().await;
-    cache.retain(|_, entry| Instant::now() < entry.expires_at);
+    let now = Instant::now();
+    cache.retain(|_, entry| now < entry.expires_at);
     cache.insert(
         key,
         CachedResolvedUpstream {
             upstream,
-            expires_at: Instant::now() + ttl,
+            expires_at: now + ttl,
         },
     );
+    if cache.len() > RESOLVE_CACHE_MAX_ENTRIES {
+        let mut by_expiry: Vec<(ResolveCacheKey, Instant)> = cache
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.expires_at))
+            .collect();
+        by_expiry.sort_by_key(|(_, expires_at)| *expires_at);
+        let remove_count = cache.len() - RESOLVE_CACHE_MAX_ENTRIES;
+        for (key, _) in by_expiry.into_iter().take(remove_count) {
+            cache.remove(&key);
+        }
+    }
 }
 
 async fn read_cached_doh_answers(state: &AppState, key: &DohCacheKey) -> Option<Vec<DohAnswer>> {
@@ -1017,14 +1285,26 @@ async fn write_cached_doh_answers(state: &AppState, key: DohCacheKey, answers: V
     }
 
     let mut cache = state.doh_cache.write().await;
-    cache.retain(|_, entry| Instant::now() < entry.expires_at);
+    let now = Instant::now();
+    cache.retain(|_, entry| now < entry.expires_at);
     cache.insert(
         key,
         CachedDohAnswers {
             answers,
-            expires_at: Instant::now() + ttl,
+            expires_at: now + ttl,
         },
     );
+    if cache.len() > DOH_CACHE_MAX_ENTRIES {
+        let mut by_expiry: Vec<(DohCacheKey, Instant)> = cache
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.expires_at))
+            .collect();
+        by_expiry.sort_by_key(|(_, expires_at)| *expires_at);
+        let remove_count = cache.len() - DOH_CACHE_MAX_ENTRIES;
+        for (key, _) in by_expiry.into_iter().take(remove_count) {
+            cache.remove(&key);
+        }
+    }
 }
 
 async fn doh_query_once(
@@ -1039,9 +1319,24 @@ async fn doh_query_once(
         .header("accept", "application/dns-json")
         .send()
         .await
-        .with_context(|| format!("failed DoH request to {endpoint}"))?
-        .error_for_status()
-        .with_context(|| format!("DoH server {endpoint} returned failure status"))?;
+        .with_context(|| format!("failed DoH request to {endpoint}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        if matches!(status.as_u16(), 400 | 404 | 405) {
+            if record_type.eq_ignore_ascii_case("HTTPS") {
+                anyhow::bail!(
+                    "DoH server {endpoint} returned HTTP {status} for a JSON DoH query; \
+                     this endpoint may not support the DoH JSON API (application/dns-json) \
+                     or HTTPS RR (needed for ECH)"
+                );
+            }
+            anyhow::bail!(
+                "DoH server {endpoint} returned HTTP {status} for a JSON DoH query; \
+                 this endpoint may not support the DoH JSON API (application/dns-json)"
+            );
+        }
+        anyhow::bail!("DoH server {endpoint} returned failure status: {status}");
+    }
 
     let payload = response
         .text()
@@ -1058,6 +1353,68 @@ async fn doh_query_once(
     }
 
     Ok(payload.answers.unwrap_or_default())
+}
+
+/// 单条 DoH 探测结果（CLI `probe-doh` 使用）。
+pub struct DohProbeResult {
+    pub endpoint: String,
+    pub a_ok: bool,
+    pub a_detail: String,
+    pub https_ok: bool,
+    pub https_detail: String,
+}
+
+/// 对配置中的每个 DoH 端点做一次 A 和 HTTPS(65) 探测。
+///
+/// HTTPS RR 里的 `ech` 是 ECH 加速的前提（上游 #6）：如果端点不支持
+/// DoH JSON API 或 HTTPS RR，这里能直接看出来，不用等页面访问失败才发现。
+pub async fn probe_doh_endpoints(config: &AppConfig) -> Vec<DohProbeResult> {
+    let client = match Client::builder()
+        .connect_timeout(DOH_CONNECT_TIMEOUT)
+        .timeout(DOH_REQUEST_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            let detail = format!("failed to build probe client: {error}");
+            return config
+                .doh_endpoints
+                .iter()
+                .map(|endpoint| DohProbeResult {
+                    endpoint: endpoint.clone(),
+                    a_ok: false,
+                    a_detail: detail.clone(),
+                    https_ok: false,
+                    https_detail: detail.clone(),
+                })
+                .collect();
+        }
+    };
+
+    let mut results = Vec::with_capacity(config.doh_endpoints.len());
+    for endpoint in &config.doh_endpoints {
+        let a = probe_doh_once(&client, endpoint, "A").await;
+        let https = probe_doh_once(&client, endpoint, "HTTPS").await;
+        results.push(DohProbeResult {
+            endpoint: endpoint.clone(),
+            a_ok: a.is_ok(),
+            a_detail: a.unwrap_or_else(|error| format!("ERR: {error}")),
+            https_ok: https.is_ok(),
+            https_detail: https.unwrap_or_else(|error| format!("ERR: {error}")),
+        });
+    }
+    results
+}
+
+async fn probe_doh_once(
+    client: &Client,
+    endpoint: &str,
+    record_type: &str,
+) -> std::result::Result<String, String> {
+    match doh_query_once(client, endpoint, "linux.do", record_type).await {
+        Ok(answers) => Ok(format!("OK ({} answers)", answers.len())),
+        Err(error) => Err(format!("{error:#}")),
+    }
 }
 
 fn min_ttl_duration(answers: &[DohAnswer]) -> Option<Duration> {
@@ -1586,6 +1943,38 @@ fn simple_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// 判断上游响应是否像 Cloudflare 质询，并返回用于日志的摘要。
+///
+/// 参考 CFluxDo 的 CfChallengeClassifier：`cf-mitigated: challenge` 是 CF 的
+/// 权威信号；没有该头时，只在 403/429/503 + HTML + 有 cf-ray 时视为可疑质询。
+/// 上游 #26 是“上游 200/ECH 正常但浏览器卡在质询循环”，这类问题必须先拿到
+/// cf-ray / cf-mitigated / content-type 才能定位，所以这里只记录，不改响应。
+fn describe_cf_challenge(status: StatusCode, headers: &HeaderMap) -> Option<String> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if let Some(mitigated) = header("cf-mitigated") {
+        if mitigated.to_ascii_lowercase().contains("challenge") {
+            return Some(format!("cf-mitigated={mitigated}"));
+        }
+    }
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let content_type = header("content-type").unwrap_or("");
+        if content_type.to_ascii_lowercase().contains("text/html") && header("cf-ray").is_some() {
+            return Some(format!(
+                "status={status} content-type={content_type} cf-ray present"
+            ));
+        }
+    }
+    None
+}
+
+/// 端口绑定失败的上下文：在 Windows 上附带占用该端口的进程（上游 #10）。
+fn bind_error_context(prefix: &str, address: &str, port: u16) -> String {
+    match crate::platform::describe_tcp_port_owner(port) {
+        Some(owner) => format!("{prefix} on {address}（{owner}）"),
+        None => format!("{prefix} on {address}"),
+    }
+}
+
 fn load_certificates(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = BufReader::new(file);
@@ -1695,5 +2084,50 @@ mod tests {
     fn rejects_unparseable_https_format() {
         assert!(parse_https_answer("this is not an HTTPS RR").is_err());
     }
-}
 
+    #[test]
+    fn detects_cf_challenge_from_mitigated_header() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("cf-mitigated", http::HeaderValue::from_static("challenge"));
+        assert!(describe_cf_challenge(http::StatusCode::OK, &headers).is_some());
+    }
+
+    #[test]
+    fn detects_html_challenge_candidate_by_status_and_cf_ray() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            http::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert("cf-ray", http::HeaderValue::from_static("abc123-FRA"));
+        assert!(describe_cf_challenge(http::StatusCode::FORBIDDEN, &headers).is_some());
+        // 200 的普通 HTML 不当作质询。
+        assert!(describe_cf_challenge(http::StatusCode::OK, &headers).is_none());
+    }
+
+    #[test]
+    fn ignores_non_html_403_and_plain_ok() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            http::HeaderValue::from_static("application/json"),
+        );
+        headers.insert("cf-ray", http::HeaderValue::from_static("abc123-FRA"));
+        assert!(describe_cf_challenge(http::StatusCode::FORBIDDEN, &headers).is_none());
+        assert!(describe_cf_challenge(http::StatusCode::OK, &http::HeaderMap::new()).is_none());
+    }
+
+    #[tokio::test]
+    async fn race_tcp_connect_returns_the_reachable_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+        // 绑定后立刻释放，得到一个大概率拒绝连接的地址。
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+
+        let (winner, _stream) = race_tcp_connect(reachable, closed).await.unwrap();
+        assert_eq!(winner, reachable);
+    }
+}
