@@ -12,7 +12,6 @@ on:
   push:
     branches:
       - main
-      - fix/v0.0.2-review-fixes
   merge_group:
   workflow_dispatch:
 
