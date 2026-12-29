@@ -990,7 +990,7 @@ fn spawn_edge_refresh(state: &Arc<AppState>, force: bool) {
         return;
     }
 
-    let state = state.clone();
+    let state = Arc::clone(state);
     tokio::spawn(async move {
         let result = refresh_edge_pool(&state).await;
         match result {
@@ -1201,9 +1201,9 @@ async fn probe_edge_candidates(
 ) -> Vec<ProbeSuccess> {
     let mut set = tokio::task::JoinSet::new();
     for candidate in candidates {
-        let state = state.clone();
+        let state = Arc::clone(state);
         let probe_host = probe_host.to_string();
-        let ech_config = ech_config.clone();
+        let ech_config = (*ech_config).clone();
         set.spawn(async move {
             let started = Instant::now();
             let result = tokio::time::timeout(
