@@ -45,6 +45,8 @@ pub enum Command {
     EnableAutostart,
     /// Remove the auto-start entry for this binary
     DisableAutostart,
+    /// 探测配置里的 DoH 端点是否支持 HTTPS RR（ECH 所需）与普通 A 查询
+    ProbeDoh,
     #[command(hide = true)]
     ConfigJson,
     #[command(hide = true)]
@@ -122,6 +124,29 @@ pub fn run(cli: Cli) -> Result<()> {
         Some(Command::DisableAutostart) => {
             autostart::disable()?;
             println!("autostart disabled");
+        }
+        Some(Command::ProbeDoh) => {
+            let paths = service::resolve_paths(cli.config)?;
+            let config = AppConfig::load_or_create(&paths.config_path)?;
+            run_async(async move {
+                let results = crate::proxy::probe_doh_endpoints(&config).await;
+                if results.is_empty() {
+                    anyhow::bail!("未配置 DoH 端点");
+                }
+                let mut any_https = false;
+                for result in &results {
+                    println!("- {}", result.endpoint);
+                    println!("    A     : {}", result.a_detail);
+                    println!("    HTTPS : {}", result.https_detail);
+                    any_https |= result.https_ok;
+                }
+                if !any_https {
+                    anyhow::bail!(
+                        "没有支持 HTTPS RR (type=HTTPS) 的 DoH 端点，无法获取 ECH 配置"
+                    );
+                }
+                Ok(())
+            })?;
         }
         Some(Command::ConfigJson) => {
             let paths = service::resolve_paths(cli.config)?;

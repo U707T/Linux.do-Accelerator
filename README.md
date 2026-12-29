@@ -170,6 +170,14 @@ cargo run --bin linuxdo-accelerator -- status
 cargo run --bin linuxdo-accelerator
 ```
 
+探测配置里的 DoH 端点是否支持 HTTPS RR / ECH（不启动加速）：
+
+```powershell
+cargo run --bin linuxdo-accelerator -- probe-doh
+```
+
+输出会分别给出每个端点的 `A` 与 `HTTPS` 查询结果；没有任何端点支持 HTTPS RR 时命令返回非零退出码。
+
 ## Configuration Paths
 
 默认情况下，程序只使用一个主配置文件 `linuxdo-accelerator.toml`。
@@ -313,6 +321,8 @@ cargo packager --release
 
 失败的 DoH 端点会被暂时跳过 60 秒再自动重试，不会每个请求都去撞一次坏端点；
 日志里会出现 `returned HTTP 400 for type=HTTPS` 或 `failed recently, cooling down` 之类的提示。
+也可以用 `linuxdo-accelerator probe-doh` 直接检测配置里的端点：`400/404/405` 通常说明该地址
+不支持 DoH JSON API（`application/dns-json`），而不是项目本身出错。
 
 ### 升级后配置会被覆盖吗？
 

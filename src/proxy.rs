@@ -1322,12 +1322,17 @@ async fn doh_query_once(
         .with_context(|| format!("failed DoH request to {endpoint}"))?;
     let status = response.status();
     if !status.is_success() {
-        if record_type.eq_ignore_ascii_case("HTTPS")
-            && matches!(status.as_u16(), 400 | 404 | 405)
-        {
+        if matches!(status.as_u16(), 400 | 404 | 405) {
+            if record_type.eq_ignore_ascii_case("HTTPS") {
+                anyhow::bail!(
+                    "DoH server {endpoint} returned HTTP {status} for a JSON DoH query; \
+                     this endpoint may not support the DoH JSON API (application/dns-json) \
+                     or HTTPS RR (needed for ECH)"
+                );
+            }
             anyhow::bail!(
-                "DoH server {endpoint} returned HTTP {status} for type=HTTPS; \
-                 this endpoint may not support HTTPS RR (needed for ECH), please use another DoH"
+                "DoH server {endpoint} returned HTTP {status} for a JSON DoH query; \
+                 this endpoint may not support the DoH JSON API (application/dns-json)"
             );
         }
         anyhow::bail!("DoH server {endpoint} returned failure status: {status}");
@@ -1348,6 +1353,68 @@ async fn doh_query_once(
     }
 
     Ok(payload.answers.unwrap_or_default())
+}
+
+/// 单条 DoH 探测结果（CLI `probe-doh` 使用）。
+pub struct DohProbeResult {
+    pub endpoint: String,
+    pub a_ok: bool,
+    pub a_detail: String,
+    pub https_ok: bool,
+    pub https_detail: String,
+}
+
+/// 对配置中的每个 DoH 端点做一次 A 和 HTTPS(65) 探测。
+///
+/// HTTPS RR 里的 `ech` 是 ECH 加速的前提（上游 #6）：如果端点不支持
+/// DoH JSON API 或 HTTPS RR，这里能直接看出来，不用等页面访问失败才发现。
+pub async fn probe_doh_endpoints(config: &AppConfig) -> Vec<DohProbeResult> {
+    let client = match Client::builder()
+        .connect_timeout(DOH_CONNECT_TIMEOUT)
+        .timeout(DOH_REQUEST_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            let detail = format!("failed to build probe client: {error}");
+            return config
+                .doh_endpoints
+                .iter()
+                .map(|endpoint| DohProbeResult {
+                    endpoint: endpoint.clone(),
+                    a_ok: false,
+                    a_detail: detail.clone(),
+                    https_ok: false,
+                    https_detail: detail.clone(),
+                })
+                .collect();
+        }
+    };
+
+    let mut results = Vec::with_capacity(config.doh_endpoints.len());
+    for endpoint in &config.doh_endpoints {
+        let a = probe_doh_once(&client, endpoint, "A").await;
+        let https = probe_doh_once(&client, endpoint, "HTTPS").await;
+        results.push(DohProbeResult {
+            endpoint: endpoint.clone(),
+            a_ok: a.is_ok(),
+            a_detail: a.unwrap_or_else(|error| format!("ERR: {error}")),
+            https_ok: https.is_ok(),
+            https_detail: https.unwrap_or_else(|error| format!("ERR: {error}")),
+        });
+    }
+    results
+}
+
+async fn probe_doh_once(
+    client: &Client,
+    endpoint: &str,
+    record_type: &str,
+) -> std::result::Result<String, String> {
+    match doh_query_once(client, endpoint, "linux.do", record_type).await {
+        Ok(answers) => Ok(format!("OK ({} answers)", answers.len())),
+        Err(error) => Err(format!("{error:#}")),
+    }
 }
 
 fn min_ttl_duration(answers: &[DohAnswer]) -> Option<Duration> {

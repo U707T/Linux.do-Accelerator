@@ -16,6 +16,7 @@
 - 并发 DoH 查询按 (host, record_type) 去重；DoH 缓存与解析缓存加上限（512 条）并淘汰最早过期项。
 - 上游响应命中 Cloudflare 质询特征（`cf-mitigated: challenge`，或 403/429/503 + HTML + cf-ray）时记录 `cf challenge detected` 诊断日志（配合上游 #26 排查）。
 - 上游建连加入 Happy Eyeballs 风格的 TCP 竞速：前两个候选地址并行建连、谁先连上先用谁，随后只发一次请求（避免重复提交 POST）。
+- 新增 `probe-doh` 子命令：逐个探测配置中的 DoH 端点是否支持 DoH JSON API / HTTPS RR，帮助判断 ECH 不可用的原因；HTTP 400/404/405 的提示文案也明确区分了“不支持 JSON API”和“不支持 HTTPS RR”。
 
 ## v0.1.15
 
