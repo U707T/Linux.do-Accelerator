@@ -410,6 +410,14 @@ fn unix_process_is_ours(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Windows 下 `is_process_running` 在 Windows 分支里已经提前返回，这里只是让
+/// 编译器在非 Unix 目标上也能找到该函数（上游 main 的 Windows 构建曾因此报
+/// E0425，导致 `cargo test --lib` 和 `cargo build` 都过不去）。
+#[cfg(not(unix))]
+fn unix_process_is_ours(_pid: u32) -> bool {
+    false
+}
+
 /// Check if a process is a zombie (defunct) on Unix.
 #[cfg(unix)]
 fn is_unix_zombie(pid: u32) -> bool {
