@@ -76,6 +76,8 @@ struct ResolvedUpstream {
     allow_plain_sni: bool,
     /// 是否允许应用全局优选赢家；用户显式指定的地址不参与。
     edge_eligible: bool,
+    /// 当前地址列表是否由全局赢家首先固定。
+    edge_pinned: bool,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -465,34 +467,46 @@ async fn dispatch_upstream_request(
     let mut attempted: Vec<SocketAddr> = Vec::new();
     let retryable = is_idempotent_method(&method);
 
-    // 非幂等请求（POST/PUT/PATCH/DELETE）只在首个候选上发送一次，绝不在请求
-    // 可能已经到达上游后换地址重发，否则论坛发帖、回复、点赞等操作可能重复。
+    // 非幂等请求（POST/PUT/PATCH/DELETE）可以在建连阶段安全地尝试多个候选，
+    // 但 HTTP 请求只发送一次，绝不在请求可能已经到达上游后换地址重发，
+    // 否则论坛发帖、回复、点赞等操作可能重复。
     if !retryable {
-        let addr = upstream.addrs[0];
-        log_upstream_attempt(
-            state,
-            request_host,
-            path_and_query,
-            upstream_scheme,
-            &upstream,
-            addr,
-            false,
-        );
-        return match send_once(
-            state,
-            upstream_scheme,
-            request_host,
-            None,
-            ech_config.clone(),
-            addr,
-            method,
-            headers,
-            body,
-            path_and_query,
-        )
-        .await
-        {
-            Ok(response) => Ok(finish_upstream_success(
+        let mut last_error = None;
+        for addr in upstream.addrs.iter().copied() {
+            log_upstream_attempt(
+                state,
+                request_host,
+                path_and_query,
+                upstream_scheme,
+                &upstream,
+                addr,
+                false,
+            );
+            let tcp = match connect_tcp(addr).await {
+                Ok(tcp) => tcp,
+                Err(error) => {
+                    log_upstream_failure(state, request_host, path_and_query, addr, &error);
+                    report_edge_failure(state, request_host, addr);
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            return match send_once_with_tcp(
+                state,
+                upstream_scheme,
+                request_host,
+                None,
+                ech_config.clone(),
+                addr,
+                tcp,
+                method.clone(),
+                headers.clone(),
+                body.clone(),
+                path_and_query,
+            )
+            .await
+            {
+                Ok(response) => Ok(finish_upstream_success(
                     state,
                     request_host,
                     upstream_port,
@@ -501,17 +515,21 @@ async fn dispatch_upstream_request(
                     response,
                 )
                 .await),
-            Err(error) => {
-                log_upstream_failure(state, request_host, path_and_query, addr, &error);
-                report_edge_failure(state, request_host, addr);
-                Err(error)
-            }
-        };
+                Err(error) => {
+                    log_upstream_failure(state, request_host, path_and_query, addr, &error);
+                    report_edge_failure(state, request_host, addr);
+                    Err(error)
+                }
+            };
+        }
+        return Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("{request_host} 没有可用的上游地址")
+        }));
     }
 
-    // Happy Eyeballs 简化版：先对前两个候选地址做 TCP 连接竞速，谁先连上用谁。
-    // 只竞速连接，HTTP 请求仍然只发送一次，避免对 POST 等非幂等请求重复提交。
-    if upstream.addrs.len() >= 2 {
+    // 幂等请求可以安全地重试。存在优选的固定赢家时不要和回退地址竞速，
+    // 先尝试赢家；只有赢家失败后才进入同地址族回退。
+    if upstream.addrs.len() >= 2 && !upstream.edge_pinned {
         let first = upstream.addrs[0];
         let second = upstream.addrs[1];
         match race_tcp_connect(first, second).await {
@@ -1310,6 +1328,7 @@ async fn resolve_upstream_base(
             ech_config: None,
             allow_plain_sni: true,
             edge_eligible: false,
+            edge_pinned: false,
         });
     }
 
@@ -1319,6 +1338,7 @@ async fn resolve_upstream_base(
         .edge_node_override()
         .map(parse_dns_host_override)
         .transpose()?;
+    let has_edge_override = edge_override.is_some();
     let cache_key = ResolveCacheKey {
         host: host.to_ascii_lowercase(),
         port,
@@ -1374,6 +1394,7 @@ async fn resolve_upstream_base(
             ech_config: None,
             allow_plain_sni: true,
             edge_eligible: false,
+            edge_pinned: false,
         });
     }
 
@@ -1387,6 +1408,7 @@ async fn resolve_upstream_base(
             ech_config: None,
             allow_plain_sni: true,
             edge_eligible: false,
+            edge_pinned: false,
         };
         write_cached_upstream(
             state,
@@ -1435,7 +1457,9 @@ async fn resolve_upstream_base(
     } else {
         tokio::try_join!(doh_lookup_ip_addrs(state, &target_host), public_lookup)?
     };
-    ips.extend(extra_ips);
+    if !has_edge_override {
+        ips.extend(extra_ips);
+    }
 
     if ips.is_empty() {
         anyhow::bail!("upstream host {target_host} resolved to no addresses");
@@ -1472,7 +1496,8 @@ async fn resolve_upstream_base(
         addrs,
         ech_config,
         allow_plain_sni: false,
-        edge_eligible: true,
+        edge_eligible: override_target.is_none() && !has_edge_override,
+        edge_pinned: false,
     };
     let resolve_ttl = min_duration_options(binding_ttl, min_duration_options(addr_ttl, extra_ttl))
         .unwrap_or(FALLBACK_RESOLVE_CACHE_TTL);
@@ -1511,6 +1536,15 @@ fn apply_edge_winner(
     if !upstream.edge_eligible || !state.config.matches_proxy_host(host) {
         return;
     }
+    // 只给真正解析到 Cloudflare 网段的域名套用共享赢家，避免把用户自行
+    // 接入的其他域名强行送到 Cloudflare 边缘。
+    if !upstream
+        .addrs
+        .iter()
+        .any(|addr| edge::is_cloudflare_ip(addr.ip()))
+    {
+        return;
+    }
     let Some(winner) = state.edge_pool.winner() else {
         return;
     };
@@ -1524,6 +1558,7 @@ fn apply_edge_winner(
         }
     }
     upstream.addrs = addrs;
+    upstream.edge_pinned = true;
 }
 
 async fn resolve_https_binding(
@@ -1988,11 +2023,15 @@ fn redact_log_path(path_and_query: &str) -> String {
         if index > 0 {
             redacted.push('/');
         }
-        if segment.len() >= 24
-            && segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
+        let token_chars = segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~' | b'.' | b'%'));
+        let token_like = (segment.len() >= 24 && token_chars)
+            || (segment.len() >= 16
+                && token_chars
+                && segment.bytes().any(|byte| byte.is_ascii_digit()))
+            || segment.len() >= 40;
+        if token_like {
             redacted.push_str("[redacted]");
         } else {
             redacted.push_str(segment);
@@ -2615,6 +2654,10 @@ mod tests {
         assert_eq!(
             redact_log_path("/activate/0123456789abcdef0123456789abcdef"),
             "/activate/[redacted]"
+        );
+        assert_eq!(
+            redact_log_path("/reset/abc123def456ghi789"),
+            "/reset/[redacted]"
         );
         assert_eq!(redact_log_path("/t/123"), "/t/123");
     }

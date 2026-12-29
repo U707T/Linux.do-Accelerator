@@ -345,6 +345,9 @@ pub fn is_process_running(pid: u32) -> bool {
 /// 停止/清理前就必须同时核对创建时间，避免误杀复用了该 PID 的无关进程。
 pub fn process_start_time(pid: u32) -> Option<u64> {
     if cfg!(target_os = "windows") {
+        if !is_process_running(pid) {
+            return None;
+        }
         return windows_process_start_time(pid);
     }
     None
@@ -360,6 +363,9 @@ pub fn process_image_path(pid: u32) -> Option<String> {
 
 /// 兼容旧版只写数字 PID 的文件：只能按可执行文件名判断是否为本程序。
 pub fn is_accelerator_process(pid: u32) -> bool {
+    if !is_process_running(pid) {
+        return false;
+    }
     process_image_path(pid)
         .and_then(|path| {
             Path::new(&path)

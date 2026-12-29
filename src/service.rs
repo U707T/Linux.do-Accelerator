@@ -10,8 +10,8 @@ use tokio::sync::watch;
 use crate::certs::{ensure_bundle, load_bundle};
 use crate::config::AppConfig;
 use crate::hosts::{
-    apply_hosts, backup_hosts_file, remove_hosts, restore_hosts_file,
-    validate_hosts_backup_file,
+    apply_hosts, backup_hosts_file, remove_hosts, restore_hosts_content,
+    restore_hosts_file, snapshot_hosts_content, validate_hosts_backup_file,
 };
 use crate::hosts_store::{BackupState, backup_state, clear_hosts_backup};
 use crate::paths::AppPaths;
@@ -89,6 +89,10 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
     );
     let _ = AppConfig::migrate_config_if_needed(&paths.config_path)?;
     let config = AppConfig::load_or_create(&paths.config_path)?;
+    if state::refresh(&paths)?.running {
+        bail!("accelerator service is already running; stop the existing instance first");
+    }
+    let _ = state::clear_pid(&paths);
     ensure_elevated(&config, with_setup)?;
     ensure_loopback_alias(&config)?;
     let bundle = if with_setup {
@@ -108,9 +112,18 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
     let watchdog = spawn_ui_lease_watchdog(paths.clone(), ui_managed_shutdown.clone(), shutdown_tx);
     let result = run_proxy(config.clone(), paths.clone(), bundle, shutdown_rx).await;
     watchdog.abort();
+    let pid_record = state::read_pid_record(&paths).ok().flatten();
+    let owned_pid = pid_record
+        .as_ref()
+        .is_some_and(|record| record.pid == pid && record.is_running());
+    let other_session = pid_record
+        .as_ref()
+        .is_some_and(|record| record.pid != pid && record.is_running());
     let _ = state::clear_pid_if_matches(&paths, pid);
     if ui_managed_shutdown.load(Ordering::SeqCst) {
-        let _ = cleanup_after_ui_disconnect(&paths, &config);
+        if owned_pid || (with_setup && !other_session) {
+            let _ = cleanup_after_ui_disconnect(&paths, &config);
+        }
         log_info(
             &paths,
             "daemon",
@@ -118,7 +131,12 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
         );
         return Ok(());
     }
-    let cleanup_result = cleanup_after_proxy_exit(&paths, &config);
+    let should_cleanup = owned_pid || (with_setup && !other_session);
+    let cleanup_result = if should_cleanup {
+        cleanup_after_proxy_exit(&paths, &config, pid)
+    } else {
+        Ok(())
+    };
     if let Err(error) = &cleanup_result {
         log_warn(
             &paths,
@@ -145,6 +163,7 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
     log_info(&paths, "helper-start", "收到启动请求，开始准备加速环境");
     let _ = AppConfig::migrate_config_if_needed(&paths.config_path)?;
     let config = AppConfig::load_or_create(&paths.config_path)?;
+    let hosts_snapshot = snapshot_hosts_content()?;
     let mut hosts_applied = false;
     let start_result = (|| -> Result<()> {
         ensure_elevated(&config, true)?;
@@ -203,9 +222,12 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
             }
 
             if hosts_applied {
-                let (_hosts_message, hosts_warning) = restore_hosts_after_stop(&paths);
-                if let Some(warning) = hosts_warning {
-                    log_warn(&paths, "helper-start", &format!("启动失败后恢复 hosts 有问题：{warning}"));
+                if let Err(error) = restore_hosts_content(hosts_snapshot.as_deref()) {
+                    log_warn(
+                        &paths,
+                        "helper-start",
+                        &format!("启动失败后恢复 hosts 快照有问题：{error:#}"),
+                    );
                 }
             }
             let _ = remove_loopback_alias(&config);
@@ -664,7 +686,7 @@ fn cleanup_after_ui_disconnect(paths: &AppPaths, config: &AppConfig) -> Result<(
     }
 }
 
-fn cleanup_after_proxy_exit(paths: &AppPaths, config: &AppConfig) -> Result<()> {
+fn cleanup_after_proxy_exit(paths: &AppPaths, config: &AppConfig, pid: u32) -> Result<()> {
     let mut issues = Vec::new();
     let (hosts_message, hosts_warning) = restore_hosts_after_stop(paths);
     if let Some(warning) = hosts_warning {
@@ -673,7 +695,7 @@ fn cleanup_after_proxy_exit(paths: &AppPaths, config: &AppConfig) -> Result<()> 
     if let Err(error) = remove_loopback_alias(config) {
         issues.push(format!("failed to remove loopback alias: {error:#}"));
     }
-    if let Err(error) = state::clear_pid(paths) {
+    if let Err(error) = state::clear_pid_if_matches(paths, pid) {
         issues.push(format!("failed to clear pid file: {error:#}"));
     }
     let _ = flush_dns_cache();

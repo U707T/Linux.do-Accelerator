@@ -21,6 +21,13 @@ pub fn apply_hosts(config: &AppConfig, paths: &AppPaths) -> Result<()> {
         let path = hosts_path();
         let original = read_hosts_for_update(&path)?;
         let backup_baseline = backup_baseline_content(&original);
+        // hosts 当前干净时重新建立本次会话的基线。这样上次停止后用户或
+        // 其他工具新增的条目会被纳入备份，不会被很久以前的旧快照覆盖。
+        // 如果 hosts 里仍有本程序的 marker block（例如上次异常退出），则
+        // 保留原基线，避免把已经被本程序修改过的内容当作原始状态。
+        if backup_baseline == original && matches!(backup_state(paths), BackupState::Ready) {
+            clear_hosts_backup(paths)?;
+        }
         ensure_hosts_backup(paths, &path, &backup_baseline)?;
         let content = render_managed_hosts(&original, config);
 
@@ -79,6 +86,36 @@ pub fn backup_hosts_file(paths: &AppPaths) -> Result<()> {
     }
 }
 
+/// 记录本次启动前的 hosts 原文，用于启动失败时精确回滚。
+pub fn snapshot_hosts_content() -> Result<Option<String>> {
+    let path = hosts_path();
+    match fs::read_to_string(&path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+pub fn restore_hosts_content(snapshot: Option<&str>) -> Result<()> {
+    let path = hosts_path();
+    match snapshot {
+        Some(content) => {
+            let current = read_hosts_for_update(&path)?;
+            if current == content {
+                return Ok(());
+            }
+            write_hosts_content(&path, &current, content)
+                .with_context(|| format!("failed to restore hosts snapshot {}", path.display()))
+        }
+        None => match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error)
+                .with_context(|| format!("failed to remove recreated hosts {}", path.display())),
+        },
+    }
+}
+
 pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
 
     {
@@ -98,11 +135,10 @@ pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
             );
         }
 
-        // 完整恢复会覆盖当前 hosts，因此使用首次备份作为明确回滚点。
+        // 完整恢复会覆盖当前 hosts，因此使用备份作为明确回滚点。备份在
+        // 下一次启动且 hosts 干净时重新建立，不在恢复后立即删除，这样
+        // 显式 restore-hosts 仍然可用。
         restore_hosts_from_backup(paths, &path, &original)?;
-        // 恢复成功后旧的基线已经没有意义。继续保留它会让下一次会话沿用
-        // 很久以前的 hosts 快照，覆盖用户在两次会话之间新增的其他条目。
-        clear_hosts_backup(paths)?;
         Ok(())
     }
 }
