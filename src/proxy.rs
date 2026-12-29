@@ -445,7 +445,7 @@ async fn dispatch_upstream_request(
     let use_tls = upstream_scheme.eq_ignore_ascii_case("https");
     let upstream = resolve_upstream(state, request_host, upstream_port, use_tls).await?;
     if state.config.edge_pool
-        && state.config.edge_override().is_none()
+        && state.config.edge_node_override().is_none()
         && state.edge_pool.winner().is_none()
     {
         spawn_edge_refresh(state, false);
@@ -979,7 +979,7 @@ fn edge_probe_host(config: &AppConfig) -> Option<String> {
 }
 
 fn spawn_edge_refresh(state: &Arc<AppState>, force: bool) {
-    if !state.config.edge_pool || state.config.edge_override().is_some() {
+    if !state.config.edge_pool || state.config.edge_node_override().is_some() {
         return;
     }
     if state.edge_refresh_running.swap(true, Ordering::SeqCst) {
