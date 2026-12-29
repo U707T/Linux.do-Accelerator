@@ -424,24 +424,77 @@ async fn dispatch_upstream_request(
         .ok_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 未提供可用的 ECH 配置"))?;
 
     let mut last_error = None;
+    let mut attempted: Vec<SocketAddr> = Vec::new();
+
+    // Happy Eyeballs 简化版：先对前两个候选地址做 TCP 连接竞速，谁先连上用谁。
+    // 只竞速连接，HTTP 请求仍然只发送一次，避免对 POST 等非幂等请求重复提交。
+    if upstream.addrs.len() >= 2 {
+        let first = upstream.addrs[0];
+        let second = upstream.addrs[1];
+        match race_tcp_connect(first, second).await {
+            Some((addr, tcp)) => {
+                log_upstream_attempt(
+                    state,
+                    request_host,
+                    path_and_query,
+                    upstream_scheme,
+                    &upstream,
+                    addr,
+                    true,
+                );
+                attempted.push(addr);
+                match send_once_with_tcp(
+                    state,
+                    upstream_scheme,
+                    request_host,
+                    None,
+                    Some(ech_config.clone()),
+                    addr,
+                    tcp,
+                    method.clone(),
+                    headers.clone(),
+                    body.clone(),
+                    path_and_query,
+                )
+                .await
+                {
+                    Ok(response) => {
+                        return Ok(finish_upstream_success(
+                            state,
+                            request_host,
+                            upstream_port,
+                            path_and_query,
+                            addr,
+                            response,
+                        )
+                        .await);
+                    }
+                    Err(error) => {
+                        log_upstream_failure(state, request_host, path_and_query, addr, &error);
+                        last_error = Some(error);
+                    }
+                }
+            }
+            None => {
+                // 两个地址都连不上，跳过它们（避免重复等待超时），继续尝试其余地址。
+                attempted.push(first);
+                attempted.push(second);
+            }
+        }
+    }
+
     for addr in upstream.addrs.iter().copied() {
-        log_upstream_debug(
+        if attempted.contains(&addr) {
+            continue;
+        }
+        log_upstream_attempt(
             state,
             request_host,
             path_and_query,
-            &format!(
-                "attempt addr={addr} scheme={upstream_scheme} ech={} edge_node={}",
-                if upstream.ech_config.is_some() {
-                    "yes"
-                } else {
-                    "no"
-                },
-                state
-                    .config
-                    .edge_node_override()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or("-")
-            ),
+            upstream_scheme,
+            &upstream,
+            addr,
+            false,
         );
         match send_once(
             state,
@@ -458,48 +511,18 @@ async fn dispatch_upstream_request(
         .await
         {
             Ok(response) => {
-                remember_successful_upstream(state, request_host, upstream_port, addr).await;
-                let status = response.response.status();
-                let cf_ray = response
-                    .response
-                    .headers()
-                    .get("cf-ray")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("-");
-                let content_type = response
-                    .response
-                    .headers()
-                    .get("content-type")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("-");
-                log_upstream_debug(
+                return Ok(finish_upstream_success(
                     state,
                     request_host,
+                    upstream_port,
                     path_and_query,
-                    &format!(
-                        "success addr={addr} protocol={} status={} cf-ray={} content-type={}",
-                        response.negotiated_protocol, status, cf_ray, content_type
-                    ),
-                );
-                if let Some(detail) = describe_cf_challenge(status, response.response.headers()) {
-                    let message = format!(
-                        "cf challenge detected: {detail} status={status} cf-ray={cf_ray} content-type={content_type}"
-                    );
-                    log_upstream_debug(state, request_host, path_and_query, &message);
-                    eprintln!(
-                        "upstream {request_host} {message}（上游 #26：若浏览器卡在验证循环，请附 operations.log 中这一行）"
-                    );
-                }
-                return Ok(response);
+                    addr,
+                    response,
+                )
+                .await);
             }
             Err(error) => {
-                log_upstream_debug(
-                    state,
-                    request_host,
-                    path_and_query,
-                    &format!("failure addr={addr} error={error:#}"),
-                );
-                eprintln!("ech upstream attempt failed for {request_host} via {addr}: {error:#}");
+                log_upstream_failure(state, request_host, path_and_query, addr, &error);
                 last_error = Some(error);
             }
         }
@@ -507,6 +530,95 @@ async fn dispatch_upstream_request(
 
     Err(last_error
         .unwrap_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 所有上游地址都握手失败")))
+}
+
+fn log_upstream_attempt(
+    state: &AppState,
+    request_host: &str,
+    path_and_query: &str,
+    upstream_scheme: &str,
+    upstream: &ResolvedUpstream,
+    addr: SocketAddr,
+    raced: bool,
+) {
+    log_upstream_debug(
+        state,
+        request_host,
+        path_and_query,
+        &format!(
+            "attempt addr={addr} scheme={upstream_scheme} ech={} edge_node={}{}",
+            if upstream.ech_config.is_some() {
+                "yes"
+            } else {
+                "no"
+            },
+            state
+                .config
+                .edge_node_override()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("-"),
+            if raced { " (tcp race)" } else { "" }
+        ),
+    );
+}
+
+fn log_upstream_failure(
+    state: &AppState,
+    request_host: &str,
+    path_and_query: &str,
+    addr: SocketAddr,
+    error: &anyhow::Error,
+) {
+    log_upstream_debug(
+        state,
+        request_host,
+        path_and_query,
+        &format!("failure addr={addr} error={error:#}"),
+    );
+    eprintln!("ech upstream attempt failed for {request_host} via {addr}: {error:#}");
+}
+
+async fn finish_upstream_success(
+    state: &AppState,
+    request_host: &str,
+    upstream_port: u16,
+    path_and_query: &str,
+    addr: SocketAddr,
+    response: UpstreamResponse,
+) -> UpstreamResponse {
+    remember_successful_upstream(state, request_host, upstream_port, addr).await;
+    let status = response.response.status();
+    let cf_ray = response
+        .response
+        .headers()
+        .get("cf-ray")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    let content_type = response
+        .response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    log_upstream_debug(
+        state,
+        request_host,
+        path_and_query,
+        &format!(
+            "success addr={addr} protocol={} status={} cf-ray={} content-type={}",
+            response.negotiated_protocol, status, cf_ray, content_type
+        ),
+    );
+    if let Some(detail) = describe_cf_challenge(status, response.response.headers()) {
+        let message = format!(
+            "cf challenge detected: {detail} status={status} cf-ray={cf_ray} content-type={content_type}"
+        );
+        log_upstream_debug(state, request_host, path_and_query, &message);
+        eprintln!(
+            "upstream {request_host} {message}（上游 #26：若浏览器卡在验证循环，请附 operations.log 中这一行）"
+        );
+    }
+    response
 }
 
 async fn send_once(
@@ -521,12 +633,42 @@ async fn send_once(
     body: Bytes,
     path_and_query: &str,
 ) -> Result<UpstreamResponse> {
+    let tcp = connect_tcp(addr).await?;
+    send_once_with_tcp(
+        state,
+        upstream_scheme,
+        request_host,
+        outer_sni,
+        ech_config,
+        addr,
+        tcp,
+        method,
+        headers,
+        body,
+        path_and_query,
+    )
+    .await
+}
+
+/// 在一条已建立（或竞速胜出）的 TCP 连接上完成上游请求。
+async fn send_once_with_tcp(
+    state: &AppState,
+    upstream_scheme: &str,
+    request_host: &str,
+    outer_sni: Option<&str>,
+    ech_config: Option<EchConfig>,
+    addr: SocketAddr,
+    tcp: tokio::net::TcpStream,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    path_and_query: &str,
+) -> Result<UpstreamResponse> {
     if upstream_scheme.eq_ignore_ascii_case("http") {
         let request =
             build_upstream_request(request_host, method, headers, body, path_and_query)?;
-        let stream = connect_tcp(addr).await?;
         return Ok(UpstreamResponse {
-            response: send_over_io(TokioIo::new(stream), request).await?,
+            response: send_over_io(TokioIo::new(tcp), request).await?,
             negotiated_protocol: "http/1.1",
         });
     }
@@ -561,7 +703,7 @@ async fn send_once(
         }
     }
 
-    let tls_stream = connect_tls(state, request_host, outer_sni, ech_config, addr).await?;
+    let tls_stream = connect_tls(state, request_host, outer_sni, ech_config, tcp, addr).await?;
     let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
     let request = build_upstream_request(request_host, method, headers, body, path_and_query)?;
 
@@ -658,10 +800,9 @@ async fn connect_tls(
     request_host: &str,
     outer_sni: Option<&str>,
     ech_config: Option<EchConfig>,
+    tcp: tokio::net::TcpStream,
     addr: SocketAddr,
 ) -> Result<TlsStream<tokio::net::TcpStream>> {
-    let tcp = connect_tcp(addr).await?;
-
     let connector = if let Some(ech_config) = ech_config {
         let provider = aws_lc_rs::default_provider();
         let mut tls_config = ClientConfig::builder_with_provider(provider.into())
@@ -682,6 +823,37 @@ async fn connect_tls(
         .connect(server_name, tcp)
         .await
         .with_context(|| format!("failed TLS handshake with upstream {addr}"))
+}
+
+/// 对两个候选地址做 TCP 连接竞速：谁先连上就返回谁，另一个连接在返回时被丢弃。
+/// 只竞速到 TCP 握手为止；TLS 与 HTTP 请求仍基于胜出连接只走一次。
+async fn race_tcp_connect(
+    first: SocketAddr,
+    second: SocketAddr,
+) -> Option<(SocketAddr, tokio::net::TcpStream)> {
+    let first_future = connect_tcp(first);
+    let second_future = connect_tcp(second);
+    tokio::pin!(first_future);
+    tokio::pin!(second_future);
+    let mut first_done = false;
+    let mut second_done = false;
+    loop {
+        tokio::select! {
+            result = &mut first_future, if !first_done => {
+                first_done = true;
+                if let Ok(stream) = result {
+                    return Some((first, stream));
+                }
+            }
+            result = &mut second_future, if !second_done => {
+                second_done = true;
+                if let Ok(stream) = result {
+                    return Some((second, stream));
+                }
+            }
+            else => return None,
+        }
+    }
 }
 
 async fn connect_tcp(addr: SocketAddr) -> Result<tokio::net::TcpStream> {
@@ -1876,5 +2048,19 @@ mod tests {
         headers.insert("cf-ray", http::HeaderValue::from_static("abc123-FRA"));
         assert!(describe_cf_challenge(http::StatusCode::FORBIDDEN, &headers).is_none());
         assert!(describe_cf_challenge(http::StatusCode::OK, &http::HeaderMap::new()).is_none());
+    }
+
+    #[tokio::test]
+    async fn race_tcp_connect_returns_the_reachable_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+        // 绑定后立刻释放，得到一个大概率拒绝连接的地址。
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+
+        let (winner, _stream) = race_tcp_connect(reachable, closed).await.unwrap();
+        assert_eq!(winner, reachable);
     }
 }

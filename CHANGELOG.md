@@ -15,6 +15,7 @@
 - DoH 端点失败后冷却 60 秒避免重复踩坑；`type=HTTPS` 返回 400/404/405 时给出“该 DoH 可能不支持 HTTPS RR / ECH”的明确提示（上游 #6）。
 - 并发 DoH 查询按 (host, record_type) 去重；DoH 缓存与解析缓存加上限（512 条）并淘汰最早过期项。
 - 上游响应命中 Cloudflare 质询特征（`cf-mitigated: challenge`，或 403/429/503 + HTML + cf-ray）时记录 `cf challenge detected` 诊断日志（配合上游 #26 排查）。
+- 上游建连加入 Happy Eyeballs 风格的 TCP 竞速：前两个候选地址并行建连、谁先连上先用谁，随后只发一次请求（避免重复提交 POST）。
 
 ## v0.1.15
 
