@@ -3,14 +3,13 @@
 <div align="center">
   <img src="./assets/icons/128x128.png" alt="Linux.do Accelerator" width="88" />
   <h1>Linux.do Accelerator</h1>
-  <p>一个原生 Rust 的 <code>linux.do</code> 专属加速器，提供 <b>CLI + 桌面 GUI</b> 双形态。</p>
+  <p>一个原生 Rust 的 <code>linux.do</code> 专属加速器（Windows 桌面端），提供 <b>CLI + 桌面 GUI</b> 双形态。</p>
 
   <p>
     <img alt="Rust" src="https://img.shields.io/badge/Rust-Native-orange?style=flat-square" />
-    <img alt="Platforms" src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android-1f6feb?style=flat-square" />
-    <img alt="Package" src="https://img.shields.io/badge/Package-EXE%20%7C%20DEB%20%7C%20DMG%20%7C%20APK-2da44e?style=flat-square" />
-    <img alt="Mode" src="https://img.shields.io/badge/Mode-CLI%20%2B%20Desktop%20%2B%20Android-6f42c1?style=flat-square" />
-    
+    <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows-1f6feb?style=flat-square" />
+    <img alt="Package" src="https://img.shields.io/badge/Package-EXE-2da44e?style=flat-square" />
+    <img alt="Mode" src="https://img.shields.io/badge/Mode-CLI%20%2B%20Desktop-6f42c1?style=flat-square" />
   </p>
 
   <p>
@@ -27,7 +26,9 @@
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=fjh1997%2FLinux.do-Accelerator&type=Date)](https://www.star-history.com/#fjh1997/Linux.do-Accelerator&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=U707T%2FLinux.do-Accelerator&type=Date)](https://www.star-history.com/#U707T/Linux.do-Accelerator&Date)
+
+> **平台说明**：当前仓库只维护 **Windows** 桌面端。原项目的 Linux / macOS / Android 代码与打包配置已归档到 [`archived/`](./archived/)，CI 与 Release 只构建 Windows（x64 / arm64）。相关历史见 CHANGELOG 与 git 记录。
 
 ## Overview
 
@@ -38,6 +39,7 @@
 - 本地监听 `127.211.73.84:80/443`
 - 为 `linux.do`、`idcflare.com` 及其子域提供本地接管和转发
 - 同时支持脚本场景下的 `CLI`，以及普通用户可双击使用的桌面 GUI
+- 关闭窗口默认缩到托盘，加速在后台继续运行
 
 ## Why This Exists
 
@@ -45,7 +47,7 @@
 
 类似 [`steamcommunity302`](https://www.dogfight360.com/blog/18682/)、`Watt Toolkit`、`dev-sidecar` 这类项目，很多是通过 `SNI` 伪造来解决问题。但 `linux.do` 运行在 Cloudflare 上，而 Cloudflare 不支持这套 `SNI` 伪造方案，所以这条路走不通。
 
-至少以目前这个项目的验证结果来看，直接依赖传统 `SNI` 伪造并不现实。至于 `SNI` 窃取 / 冒用同 CDN 站点，或者把 `SNI` 设空这类思路，我这里还没有做完验证，所以 README 里不把它们当作当前可用方案，只先作为可能方向保留判断。
+至少以目前这个项目的验证结果来看，直接依赖传统 `SNI` 伪造并不现实。
 
 对 `linux.do` 来说，比较可行的办法是通过 `ECH` 对 `SNI` 进行加密，从而绕过运营商的阻断。但问题又来了：运营商会拦截 `linux.do` 正常 DNS 返回里的 `ECH key`，导致浏览器拿不到密钥，自然也就无法完成 `ECH`。
 
@@ -62,8 +64,6 @@
 
 - 项目可以无需梯子一键加速 `linux.do`
 - 默认内置的是秦始皇的 `DoH`，同时也支持你自己配置多个私人 `DoH`
-- 支持 `Linux`、`Windows`、`macOS` 三端
-- 额外提供 Android 非 Root 版
 - 项目所有流量都在本地处理，没有任何第三方服务器转发
 - 需要安装系统证书，并会监听 `127.211.73.84` 上的 `80/443` 端口
 - 理论上也支持其他被阻断、但支持 `ECH` 的网站，不过这类站点很少
@@ -74,28 +74,11 @@
 
 - 原生 Rust 实现，不依赖 Node 运行时
 - GUI 与后台代理逻辑分离，窗口关闭或最小化后后台仍可继续工作
+- 关闭窗口默认缩到托盘（可在设置中改为直接退出），托盘菜单支持开始/停止加速
 - 支持系统提权，适合证书安装、`hosts` 写入和 `127.211.73.84:80/443` 低端口监听
 - 配置项集中在单个 `linuxdo-accelerator.toml`
-- Android 非 Root 版通过 DNS 代理接管 `linux.do` 相关解析，无需 Root、无需安装证书
-- 三端统一思路：
-  - Windows：双击打开 `.exe`
-  - Linux：安装 `.deb` 后桌面启动
-  - macOS：拖入 `Applications` 后直接打开
-
-## Android
-
-Android 版目前走的是 DNS 代理接管方案：
-
-- 无需 Root
-- 无需安装证书
-- 只接管 `linux.do` 及其子域的 DNS
-- 普通域名仍走系统默认 DNS
-
-当前限制也比较明确：
-
-- 推荐使用 Chrome、Edge 这类支持 `ECH / HTTPS RR` 的浏览器
-- 系统自带浏览器和 WebView 不一定支持 `ECH`，在部分设备上可能仍会超时
-- 后续可能继续提供 Root 版，配合系统证书安装改善系统浏览器和 WebView 兼容性
+- 首次运行不再因配置文件缺失而静默崩溃；启动失败会弹出错误框并写入 `operations.log`
+- 端口被占用时会提示占用端口的进程名与 PID
 
 ## GUI
 
@@ -103,16 +86,17 @@ Android 版目前走的是 DNS 代理接管方案：
 
 - `开始加速 / 停止加速`
 - `恢复 hosts / 彻底恢复原始状态`
-- 标题栏三个窗口控件（从左到右）：`↧` 最小化到托盘、`-` 最小化到任务栏/Dock、`X` 关闭
+- 标题栏三个窗口控件（从左到右）：`↧` 最小化到托盘、`-` 最小化到任务栏、`X` 关闭
 - 状态与最近操作日志展示
 - 当前上游、DoH、证书和域名接管范围预览
 - 配置和关于面板
 
-平台行为：
+窗口行为：
 
-- Windows：支持托盘最小化与恢复
-- Linux：Wayland / GNOME 下使用托盘代理恢复窗口
-- macOS：支持最小化到 Dock，已接入菜单栏图标恢复链路
+- `X`、`Alt+F4`、任务栏“关闭窗口”默认**缩到托盘**，加速在后台继续；
+- 可在「详情与设置 → 关闭窗口行为」里取消勾选，改为直接退出（对应配置项 `close_behavior = "exit"`）；
+- 托盘菜单包含 `打开窗口 / 开始加速 / 停止加速 / 退出程序`，悬停提示显示当前状态；
+- 托盘菜单的「退出程序」始终是直接退出。
 
 ## 合规说明
 
@@ -130,59 +114,59 @@ Android 版目前走的是 DNS 代理接管方案：
 
 初始化默认配置：
 
-```bash
+```powershell
 cargo run --bin linuxdo-accelerator -- init-config
 ```
 
-准备证书和 `hosts`：
+准备证书和 `hosts`（需要管理员权限）：
 
-```bash
-sudo cargo run --bin linuxdo-accelerator -- setup
+```powershell
+cargo run --bin linuxdo-accelerator -- setup
 ```
 
 仅准备 `hosts` 规则：
 
-```bash
-sudo cargo run --bin linuxdo-accelerator -- apply-hosts
+```powershell
+cargo run --bin linuxdo-accelerator -- apply-hosts
 ```
 
 手动确保首次 `hosts` 基线备份存在：
 
-```bash
+```powershell
 cargo run --bin linuxdo-accelerator -- backup-hosts
 ```
 
 恢复到首次接管前的 `hosts` 完整备份：
 
-```bash
-sudo cargo run --bin linuxdo-accelerator -- restore-hosts
+```powershell
+cargo run --bin linuxdo-accelerator -- restore-hosts
 ```
 
-> `backup-hosts` 默认只创建**首次基线备份**，不会覆盖已有备份。  
+> `backup-hosts` 默认只创建**首次基线备份**，不会覆盖已有备份。
 > `clean-hosts` / `restore-hosts` 仅适合在加速服务已停止时使用；
 > 如果目标是“尽量完整回到初始状态”，优先使用 `cleanup`。
 
 前台直接启动：
 
-```bash
-sudo cargo run --bin linuxdo-accelerator -- start
+```powershell
+cargo run --bin linuxdo-accelerator -- start
 ```
 
 停止后台加速：
 
-```bash
-sudo cargo run --bin linuxdo-accelerator -- stop
+```powershell
+cargo run --bin linuxdo-accelerator -- stop
 ```
 
 查看当前状态：
 
-```bash
+```powershell
 cargo run --bin linuxdo-accelerator -- status
 ```
 
 直接打开 GUI：
 
-```bash
+```powershell
 cargo run --bin linuxdo-accelerator
 ```
 
@@ -192,21 +176,19 @@ cargo run --bin linuxdo-accelerator
 
 | 平台 | 主配置文件 | 运行状态目录 | 证书目录 |
 | --- | --- | --- | --- |
-| Linux | `~/.config/linuxdo-accelerator/linuxdo-accelerator.toml` | `~/.local/share/linuxdo-accelerator/runtime` | `~/.local/share/linuxdo-accelerator/certs` |
 | Windows | `%APPDATA%\linuxdo\linuxdo-accelerator\config\linuxdo-accelerator.toml` | `%LOCALAPPDATA%\linuxdo\linuxdo-accelerator\data\runtime` | `%LOCALAPPDATA%\linuxdo\linuxdo-accelerator\data\certs` |
-| macOS | `~/Library/Application Support/io.linuxdo.linuxdo-accelerator/linuxdo-accelerator.toml` | `~/Library/Application Support/io.linuxdo.linuxdo-accelerator/runtime` | `~/Library/Application Support/io.linuxdo.linuxdo-accelerator/certs` |
-| Android | `/storage/emulated/0/Android/media/io.linuxdo.accelerator.android/linuxdo-accelerator.toml` | Android VPN 运行时内存态 | 非 Root 版无需证书 |
 
 如果显式指定：
 
-```bash
-linuxdo-accelerator --config /path/to/linuxdo-accelerator.toml
+```powershell
+linuxdo-accelerator --config C:\path\to\linuxdo-accelerator.toml
 ```
 
 程序会改用该配置文件；对应的 `runtime` 和 `certs` 目录也会优先跟着这个配置目录走。
 `runtime` 目录中还会保存 `hosts.backup` 与 `hosts.backup.json`，用于完整恢复首次接管前的
 `hosts` 内容与原始文件属性。
 此外还会写入 `operations.log`，记录启动、停止、恢复和清理等关键操作结果，便于排查问题。
+启动失败（含提权子进程失败）的原因也会写入这里。
 
 ## Config Example
 
@@ -220,6 +202,8 @@ proxy_domains = ["linux.do", "www.linux.do"]
 certificate_domains = ["linux.do", "www.linux.do", "*.linux.do"]
 ca_common_name = "Linux.do Accelerator Root CA"
 server_common_name = "linux.do"
+# 关闭窗口时的行为："tray"（默认，缩到托盘，后台继续加速）或 "exit"（直接退出）
+close_behavior = "tray"
 ```
 
 当前项目把以下内容统一放在同一个配置文件中：
@@ -228,6 +212,7 @@ server_common_name = "linux.do"
 - 接管域名列表
 - 证书 SAN 域名列表
 - 监听地址和端口
+- 关窗行为（缩到托盘 / 直接退出）
 
 默认监听地址和 hosts 回环地址使用 `127.211.73.84`，而不是 `127.0.0.1`，这样可以尽量减少与其他只占用 `127.0.0.1` 的本地代理/抓包/加速软件冲突。
 
@@ -235,63 +220,38 @@ server_common_name = "linux.do"
 
 项目当前只包含一个统一可执行文件：
 
-- `linuxdo-accelerator`
+- `linuxdo-accelerator.exe`
   - 默认直接打开桌面 GUI
   - 传入命令参数后作为 CLI 使用
   - 负责 `setup / apply-hosts / backup-hosts / restore-hosts / start / stop / status / gui` 等命令
   - Windows 下打包为可双击启动的 `.exe`
-  - Linux 下由 `.desktop` 启动
-  - macOS 下打包为 `.app / .dmg`
-
-Android 版当前单独打包为 APK：
-
-- `linuxdo-accelerator-android-arm64-v8a.apk`
-- `linuxdo-accelerator-android-x86_64.apk`
+  - 便携版（filename 带 hash 的裸 exe）同样可以正常工作，不再要求文件名必须是 `linuxdo-accelerator.exe`
 
 ## Packaging
 
 项目使用 [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager)，打包配置直接写在 [`Cargo.toml`](./Cargo.toml) 的 `[package.metadata.packager]` 下：
 
 - Windows：`NSIS .exe`，同时输出 `x64` 和 `arm64` 两个变体
-- Linux：`.deb`，同时输出 `amd64` 和 `arm64` 两个变体
-- macOS：`.dmg`，同时输出 `Apple Silicon (arm64)` 和 `Intel (x64)` 两个变体
-- Android：`.apk`，同时输出 `arm64-v8a` 和 `x86_64` 两个变体
 
 本地打包：
 
-```bash
+```powershell
 cargo install cargo-packager --locked
 cargo packager --release
 ```
 
-只打 Linux `deb`：
-
-```bash
-cargo packager -f deb --release
-```
-
-macOS 安装提示：
-
-- 如果首次打开 `.app` 或安装 `.dmg` 后遇到系统拦截，需要去“设置 -> 隐私与安全性”里点击“允许”
-- 允许后再重新打开应用即可
-- 如果仍然打不开，可以在“隐私与安全性”页面里找到对应提示后再次确认放行
-
 ## GitHub Actions
 
-macOS 不再走本地交叉编译脚本，而是通过 GitHub Actions 原生构建：
-
-- Linux runner：生成 `.deb`
-- Linux ARM runner：生成 `arm64 .deb`
-- Windows runner：生成 `x64 NSIS .exe`
-- Windows ARM runner：生成 `arm64 NSIS .exe`
-- macOS ARM runner：生成 `arm64 .dmg`
-- macOS Intel runner：生成 `x64 .dmg`
-- Android runner：生成 `arm64-v8a .apk`
-- Android runner：生成 `x86_64 .apk`
+- Windows x64：生成 `x64 NSIS .exe`
+- Windows ARM：生成 `arm64 NSIS .exe`
 
 相关工作流见：
 
 - [`.github/workflows/build-release.yml`](./.github/workflows/build-release.yml)
+- [`.github/workflows/publish-edge-pre-release.yml`](./.github/workflows/publish-edge-pre-release.yml)
+- [`.github/workflows/pr-ci.yml`](./.github/workflows/pr-ci.yml)
+
+`pr-ci.yml` 只在 `windows-latest` 上运行 `cargo test --release --locked --lib` 与二进制构建。
 
 ## Current Scope
 
@@ -300,15 +260,17 @@ macOS 不再走本地交叉编译脚本，而是通过 GitHub Actions 原生构�
 - 站点专属本地接管，不是系统全局代理
 - 以 `HTTP / HTTPS` 为主
 - 侧重 `linux.do`、`idcflare.com` 及其关联域名
+- Windows 桌面端
 
 ## Development Notes
 
 本项目已经完成并验证过的关键点：
 
-- Linux Wayland / GNOME 下的最小化和恢复
 - Windows 托盘恢复、图标打包和无黑框提权
-- macOS 本机编译与窗口最小化恢复链路
 - 证书、`hosts` 和运行状态文件统一管理
+- 首次启动（空配置目录）不再崩溃
+- 关闭窗口默认缩到托盘，加速在后台继续
+- 托盘菜单可开始/停止加速，悬停提示显示状态
 
 ## Hosts Safety Notes
 
@@ -319,6 +281,47 @@ macOS 不再走本地交叉编译脚本，而是通过 GitHub Actions 原生构�
 - Windows 下会在写入前自动处理 `hosts` 的只读属性，并在写入后恢复原始文件属性
 - Windows 下对 `hosts` 原子替换增加了共享冲突重试，降低杀软 / 系统进程短暂占用导致的恢复失败概率
 - 当前恢复范围以 `hosts` 内容与常见文件属性为主，不额外恢复自定义 ACL / owner
+
+## FAQ / 已知限制
+
+### 为什么开启加速后，某个 App 无法访问？
+
+本项目的接管方式只有 **`hosts`（域名 → 回环 IP）+ 本地 80/443 反代**，因此：
+
+- 只对配置里列出的域名生效；
+- 如果那个 App 使用 IP 直连、自己的 DNS / DoH、或自带代理，hosts 不会改变它的解析结果；
+- 如果它解析到了 `127.211.73.84`，但也只监听 80/443，那么非 HTTP(S) 协议会失败；
+- 无法按“进程”或“URL”排除，因为 hosts 本身不支持。
+
+如遇此类问题，可以临时把不想要的域名从 `proxy_domains` / `hosts_domains` 中移除后再重启加速。
+
+### 和 Steam++ 等 hosts 模式的加速工具冲突怎么办？
+
+两个工具都会改写同一份 `hosts`，会互相覆盖。请**先停止另一方**，再启动本程序；停止本程序时再恢复 `hosts`。
+
+### 关闭窗口后加速没了？
+
+旧版本里确实如此。现在默认 `X` / `Alt+F4` 会缩到托盘（加速继续），并在设置里提供“直接退出”的选项。若你改成了 `exit`，或在托盘里点了「退出程序」，加速会随程序退出。
+
+### 端口 80/443 被占用
+
+启动失败时日志会写明占用端口的进程（例如 `端口 80 被 xxx.exe（PID 1234）占用`）。常见占用者：IIS / World Wide Web Publishing 服务、其他本地代理/加速器、旧的本程序进程。停止占用方后重试，或修改配置中的 `http_port` / `https_port`。
+
+### 我用的 DoH 返回 400 / 不支持 ECH
+
+并非所有 DoH 都支持 `type=HTTPS` 查询（例如 `223.5.5.5` 的阿里 DoH 只支持 A/AAAA）。本项目依赖 HTTPS RR 里的 ECH 配置，请使用支持 HTTPS RR 的 DoH。遇到 400 时先换一个 DoH 端点。
+
+### 修改了配置，重启后又变回默认了？
+
+当前版本在配置版本标记缺失或与本次构建不一致时，会先备份旧文件（`linuxdo-accelerator.toml.bak`）再重置为默认配置。升级后如果发现设置被覆盖，可以从 `.bak` 中恢复你手改的字段。
+
+### 启动失败 / 没有任何界面
+
+现在启动失败会弹出系统错误框，同时把原因写入 `runtime\operations.log`。反馈问题时请附上该日志。
+
+### 为什么没有 Linux / macOS / Android 版了？
+
+本仓库当前只维护 Windows 端；原平台代码与打包脚本已归档在 [`archived/`](./archived/) 目录，仅作参考，不参与构建。如有需要可以基于归档自行恢复。
 
 ## Inspirations
 

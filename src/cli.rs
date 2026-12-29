@@ -5,7 +5,6 @@ use clap::{Parser, Subcommand};
 
 use crate::autostart;
 use crate::config::AppConfig;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::gui;
 use crate::service;
 
@@ -64,15 +63,9 @@ pub fn run(cli: Cli) -> Result<()> {
     let auto_start = cli.autostart;
     match cli.command {
         None | Some(Command::Gui) => {
-            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
                 let config_path = service::init_config(cli.config.clone())?;
                 gui::run(config_path, auto_start)?;
-            }
-            #[cfg(target_os = "android")]
-            {
-                let _ = auto_start;
-                anyhow::bail!("GUI is not supported on Android yet; use CLI subcommands");
             }
         }
         Some(Command::InitConfig) => {
@@ -143,20 +136,12 @@ pub fn run(cli: Cli) -> Result<()> {
             run_async(service::run_foreground(cli.config, false))?;
         }
         Some(Command::PrivilegedHelper) => {
-            #[cfg(unix)]
-            service::run_privileged_helper(cli.config)?;
-            #[cfg(not(unix))]
             anyhow::bail!("privileged-helper is only supported on Unix");
         }
         Some(Command::TrayShell) => {
-            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
                 let config_path = service::init_config(cli.config)?;
                 gui::run_tray_shell(config_path, cli.tray_ready_file)?;
-            }
-            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-            {
-                anyhow::bail!("tray-shell is not supported on this platform");
             }
         }
     }

@@ -2,19 +2,14 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(windows)]
 use std::{thread, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-#[cfg(windows)]
 use std::ffi::OsStr;
-#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
-#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
     SetFileAttributesW,
@@ -32,7 +27,6 @@ struct HostsBackupMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HostsFileAttributes {
     readonly: bool,
-    #[cfg(windows)]
     raw_file_attributes: u32,
 }
 
@@ -230,7 +224,6 @@ fn load_backup_meta(paths: &AppPaths) -> Result<HostsBackupMeta> {
 }
 
 fn source_path_matches(source_path: &Path, recorded_path: &str) -> bool {
-    #[cfg(windows)]
     {
         return source_path
             .to_string_lossy()
@@ -238,10 +231,6 @@ fn source_path_matches(source_path: &Path, recorded_path: &str) -> bool {
             .eq_ignore_ascii_case(&recorded_path.replace('/', "\\"));
     }
 
-    #[cfg(not(windows))]
-    {
-        source_path.to_string_lossy() == recorded_path
-    }
 }
 
 fn write_hosts_content_inner(
@@ -353,7 +342,6 @@ fn snapshot_file_attributes(path: &Path) -> Result<HostsFileAttributes> {
     let metadata =
         fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
 
-    #[cfg(windows)]
     {
         Ok(HostsFileAttributes {
             readonly: metadata.permissions().readonly(),
@@ -361,16 +349,9 @@ fn snapshot_file_attributes(path: &Path) -> Result<HostsFileAttributes> {
         })
     }
 
-    #[cfg(not(windows))]
-    {
-        Ok(HostsFileAttributes {
-            readonly: metadata.permissions().readonly(),
-        })
-    }
 }
 
 fn set_file_writable(path: &Path, attributes: &HostsFileAttributes) -> Result<()> {
-    #[cfg(windows)]
     {
         let writable_attributes = normalize_windows_file_attributes(
             attributes.raw_file_attributes & !FILE_ATTRIBUTE_READONLY,
@@ -378,20 +359,9 @@ fn set_file_writable(path: &Path, attributes: &HostsFileAttributes) -> Result<()
         set_windows_file_attributes(path, writable_attributes)
     }
 
-    #[cfg(not(windows))]
-    {
-        let _ = attributes;
-        let mut permissions = fs::metadata(path)
-            .with_context(|| format!("failed to stat {}", path.display()))?
-            .permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions)
-            .with_context(|| format!("failed to clear readonly on {}", path.display()))
-    }
 }
 
 fn restore_file_attributes(path: &Path, attributes: &HostsFileAttributes) -> Result<()> {
-    #[cfg(windows)]
     {
         set_windows_file_attributes(
             path,
@@ -399,18 +369,8 @@ fn restore_file_attributes(path: &Path, attributes: &HostsFileAttributes) -> Res
         )
     }
 
-    #[cfg(not(windows))]
-    {
-        let mut permissions = fs::metadata(path)
-            .with_context(|| format!("failed to stat {}", path.display()))?
-            .permissions();
-        permissions.set_readonly(attributes.readonly);
-        fs::set_permissions(path, permissions)
-            .with_context(|| format!("failed to set permissions on {}", path.display()))
-    }
 }
 
-#[cfg(windows)]
 fn set_windows_file_attributes(path: &Path, attributes: u32) -> Result<()> {
     let wide = wide_null(path.as_os_str());
     let result = unsafe { SetFileAttributesW(wide.as_ptr(), attributes) };
@@ -421,7 +381,6 @@ fn set_windows_file_attributes(path: &Path, attributes: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 fn normalize_windows_file_attributes(attributes: u32) -> u32 {
     if attributes == 0 {
         FILE_ATTRIBUTE_NORMAL
@@ -430,7 +389,6 @@ fn normalize_windows_file_attributes(attributes: u32) -> u32 {
     }
 }
 
-#[cfg(windows)]
 fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<()> {
     let temp_wide = wide_null(temp_path.as_os_str());
     let target_wide = wide_null(target_path.as_os_str());
@@ -469,33 +427,19 @@ fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<()> {
     unreachable!("windows replace retry loop should have returned before reaching the end")
 }
 
-#[cfg(windows)]
 fn should_retry_windows_replace_error(error: &std::io::Error) -> bool {
     should_retry_windows_replace_error_code(error.raw_os_error())
 }
 
-#[cfg(windows)]
 fn should_retry_windows_replace_error_code(code: Option<i32>) -> bool {
     matches!(code, Some(5 | 32 | 33 | 1175))
 }
 
-#[cfg(windows)]
 fn replace_retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(80 * u64::from(attempt + 1))
 }
 
-#[cfg(not(windows))]
-fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<()> {
-    fs::rename(temp_path, target_path).with_context(|| {
-        format!(
-            "failed to replace {} with {}",
-            target_path.display(),
-            temp_path.display()
-        )
-    })
-}
 
-#[cfg(windows)]
 fn wide_null(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -650,7 +594,6 @@ mod tests {
         cleanup_test_dir(&test_dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn windows_retryable_replace_errors_cover_common_lock_cases() {
         assert!(super::should_retry_windows_replace_error_code(Some(5)));

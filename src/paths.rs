@@ -94,23 +94,7 @@ impl AppPaths {
 }
 
 fn default_app_dirs() -> Result<(PathBuf, PathBuf)> {
-    #[cfg(target_os = "android")]
-    {
-        let root = PathBuf::from("/data/local/tmp/linuxdo-accelerator");
-        return Ok((root.join("config"), root.join("data")));
-    }
 
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(home) = effective_linux_home_dir() {
-            return Ok((
-                home.join(".config").join("linuxdo-accelerator"),
-                home.join(".local")
-                    .join("share")
-                    .join("linuxdo-accelerator"),
-            ));
-        }
-    }
 
     let dirs = ProjectDirs::from("io", "linuxdo", "linuxdo-accelerator")
         .ok_or_else(|| anyhow!("failed to resolve platform application directories"))?;
@@ -118,32 +102,4 @@ fn default_app_dirs() -> Result<(PathBuf, PathBuf)> {
         dirs.config_dir().to_path_buf(),
         dirs.data_local_dir().to_path_buf(),
     ))
-}
-
-#[cfg(target_os = "linux")]
-fn effective_linux_home_dir() -> Option<PathBuf> {
-    let uid = std::env::var("PKEXEC_UID")
-        .ok()
-        .or_else(|| std::env::var("SUDO_UID").ok())
-        .and_then(|value| value.parse::<u32>().ok());
-
-    if let Some(uid) = uid
-        && let Some(home) = home_dir_from_uid(uid)
-    {
-        return Some(home);
-    }
-
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
-#[cfg(target_os = "linux")]
-fn home_dir_from_uid(uid: u32) -> Option<PathBuf> {
-    unsafe {
-        let passwd = libc::getpwuid(uid);
-        if passwd.is_null() {
-            return None;
-        }
-        let home = std::ffi::CStr::from_ptr((*passwd).pw_dir);
-        Some(PathBuf::from(home.to_string_lossy().into_owned()))
-    }
 }

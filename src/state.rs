@@ -1,5 +1,4 @@
 use std::fs;
-#[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use crate::paths::AppPaths;
 use crate::platform::is_process_running;
 use crate::platform::sync_user_ownership;
-#[cfg(target_os = "windows")]
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,7 +273,6 @@ fn replace_file(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
 fn move_file_replace(src: &Path, dst: &Path) -> Result<()> {
     let src_wide: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
     let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -290,9 +287,4 @@ fn move_file_replace(src: &Path, dst: &Path) -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("MoveFileExW failed");
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn move_file_replace(src: &Path, dst: &Path) -> Result<()> {
-    fs::rename(src, dst).context("rename failed")
 }

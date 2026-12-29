@@ -419,8 +419,8 @@ fn cleanup_legacy_network_profile(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppConfig, CURRENT_CONFIG_VERSION, DEFAULT_APP_CONFIG, backup_config_path,
-        version_marker_path,
+        AppConfig, CloseBehavior, CURRENT_CONFIG_VERSION, DEFAULT_APP_CONFIG,
+        backup_config_path, version_marker_path,
     };
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -656,6 +656,37 @@ server_common_name = "linux.do"
         assert!(!migrated);
         assert!(!backup_config_path(&config_path).exists());
 
+        cleanup_test_dir(&root);
+    }
+
+    /// close_behavior 的默认值与显式配置解析。
+    #[test]
+    fn close_behavior_defaults_to_tray_and_parses_exit() {
+        // 默认配置：缩到托盘。
+        let root = create_test_dir("close-behavior-default");
+        let config_path = root.join("linuxdo-accelerator.toml");
+        std::fs::write(&config_path, DEFAULT_APP_CONFIG).unwrap();
+        write_current_version_marker(&config_path);
+        let config = AppConfig::load_or_create(&config_path).unwrap();
+        assert_eq!(config.close_behavior, CloseBehavior::Tray);
+        cleanup_test_dir(&root);
+
+        // 显式改成退出。
+        let root = create_test_dir("close-behavior-exit");
+        let config_path = root.join("linuxdo-accelerator.toml");
+        std::fs::write(&config_path, "close_behavior = \"exit\"\n").unwrap();
+        write_current_version_marker(&config_path);
+        let config = AppConfig::load_or_create(&config_path).unwrap();
+        assert_eq!(config.close_behavior, CloseBehavior::Exit);
+        cleanup_test_dir(&root);
+
+        // 旧配置缺少该字段时取默认值，不报错。
+        let root = create_test_dir("close-behavior-missing");
+        let config_path = root.join("linuxdo-accelerator.toml");
+        std::fs::write(&config_path, "server_common_name = \"linux.do\"\n").unwrap();
+        write_current_version_marker(&config_path);
+        let config = AppConfig::load_or_create(&config_path).unwrap();
+        assert_eq!(config.close_behavior, CloseBehavior::Tray);
         cleanup_test_dir(&root);
     }
 

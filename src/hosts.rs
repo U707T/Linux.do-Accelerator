@@ -14,12 +14,7 @@ const START_MARKER: &str = "# >>> linuxdo-accelerator >>>";
 const END_MARKER: &str = "# <<< linuxdo-accelerator <<<";
 
 pub fn apply_hosts(config: &AppConfig, paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return apply_android_hosts(config, paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
         let original = fs::read_to_string(&path)
@@ -40,13 +35,7 @@ pub fn apply_hosts(config: &AppConfig, paths: &AppPaths) -> Result<()> {
 }
 
 pub fn hosts_are_applied(config: &AppConfig) -> Result<bool> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = config;
-        return Ok(true);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
         let original = fs::read_to_string(&path)
@@ -56,12 +45,7 @@ pub fn hosts_are_applied(config: &AppConfig) -> Result<bool> {
 }
 
 pub fn remove_hosts(_paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return remove_android_hosts(_paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
         let original = fs::read_to_string(&path)
@@ -79,12 +63,7 @@ pub fn remove_hosts(_paths: &AppPaths) -> Result<()> {
 }
 
 pub fn backup_hosts_file(paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return backup_android_hosts(paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
         let original = fs::read_to_string(&path)
@@ -95,12 +74,7 @@ pub fn backup_hosts_file(paths: &AppPaths) -> Result<()> {
 }
 
 pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        return restore_android_hosts(paths);
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         let path = hosts_path();
         let original = fs::read_to_string(&path)
@@ -113,19 +87,12 @@ pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
 }
 
 pub fn validate_hosts_backup_file(paths: &AppPaths) -> Result<()> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = paths;
-        return Ok(());
-    }
 
-    #[cfg(not(target_os = "android"))]
     {
         validate_hosts_backup(paths, &hosts_path())
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn render_managed_hosts(original: &str, config: &AppConfig) -> String {
     let newline = detect_newline(original);
     let managed_hosts = config
@@ -155,7 +122,6 @@ fn render_managed_hosts(original: &str, config: &AppConfig) -> String {
     content
 }
 
-#[cfg(not(target_os = "android"))]
 fn strip_conflicting_host_entries(content: &str, managed_hosts: &HashSet<String>) -> String {
     if managed_hosts.is_empty() {
         return content.to_string();
@@ -206,62 +172,15 @@ fn strip_conflicting_host_entries(content: &str, managed_hosts: &HashSet<String>
     output.join(newline)
 }
 
-#[cfg(not(target_os = "android"))]
 fn backup_baseline_content(original: &str) -> String {
     strip_managed_block(original)
 }
 
-#[cfg(target_os = "android")]
-fn apply_android_hosts(_config: &AppConfig, paths: &AppPaths) -> Result<()> {
-    let marker_path = android_hosts_marker_path(paths);
-    if let Some(parent) = marker_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    fs::write(
-        &marker_path,
-        "android uses internal dns_hosts overrides; system hosts is not touched\n",
-    )
-    .with_context(|| format!("failed to write {}", marker_path.display()))?;
-    Ok(())
-}
 
-#[cfg(target_os = "android")]
-fn remove_android_hosts(paths: &AppPaths) -> Result<()> {
-    let marker_path = android_hosts_marker_path(paths);
-    if marker_path.exists() {
-        fs::remove_file(&marker_path)
-            .with_context(|| format!("failed to remove {}", marker_path.display()))?;
-    }
-    Ok(())
-}
 
-#[cfg(target_os = "android")]
-fn backup_android_hosts(paths: &AppPaths) -> Result<()> {
-    fs::write(
-        &paths.hosts_backup_path,
-        "android uses internal dns_hosts overrides; no system hosts backup is required\n",
-    )
-    .with_context(|| format!("failed to write {}", paths.hosts_backup_path.display()))?;
-    fs::write(
-        &paths.hosts_backup_meta_path,
-        "{\"android\":true,\"mode\":\"dns_hosts_override\"}\n",
-    )
-    .with_context(|| format!("failed to write {}", paths.hosts_backup_meta_path.display()))?;
-    Ok(())
-}
 
-#[cfg(target_os = "android")]
-fn restore_android_hosts(paths: &AppPaths) -> Result<()> {
-    remove_android_hosts(paths)
-}
 
-#[cfg(target_os = "android")]
-fn android_hosts_marker_path(paths: &AppPaths) -> PathBuf {
-    paths.runtime_dir.join("android-dns-hosts.txt")
-}
 
-#[cfg(not(target_os = "android"))]
 fn detect_newline(content: &str) -> &'static str {
     if content.contains("\r\n") {
         "\r\n"
@@ -270,7 +189,6 @@ fn detect_newline(content: &str) -> &'static str {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn strip_managed_block(content: &str) -> String {
     let newline = if content.contains("\r\n") {
         "\r\n"
@@ -300,7 +218,6 @@ fn strip_managed_block(content: &str) -> String {
     output.join(newline)
 }
 
-#[cfg(not(target_os = "android"))]
 fn hosts_path() -> PathBuf {
     if cfg!(target_os = "windows") {
         PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
@@ -309,14 +226,6 @@ fn hosts_path() -> PathBuf {
     }
 }
 
-#[cfg(target_os = "android")]
-fn hosts_path() -> PathBuf {
-    if cfg!(target_os = "android") {
-        PathBuf::from("/system/etc/hosts")
-    } else {
-        unreachable!()
-    }
-}
 
 #[cfg(test)]
 mod tests {
