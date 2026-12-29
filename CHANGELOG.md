@@ -10,6 +10,11 @@
 - 修复上游 main 在 Windows 上因缺少非 Unix 版 `unix_process_is_ours` 而无法编译的问题。
 - 平台收窄：只维护 Windows 版；Linux / macOS / Android 代码、打包与脚本归档到 `archived/`，CI 与 Release 只构建 Windows。
 - README 补充 FAQ，说明 hosts / 回环反代架构的已知限制。
+- 升级配置时不再整份重置为默认值：先备份到 `.bak`，能解析的配置保留用户设置、只刷新版本标记；只有损坏到无法解析才退回默认（上游 #5）。
+- `hosts` 文件被删除（`os error 2`）时按微软默认模板自动重建，不再直接失败（上游 #16）。
+- DoH 端点失败后冷却 60 秒避免重复踩坑；`type=HTTPS` 返回 400/404/405 时给出“该 DoH 可能不支持 HTTPS RR / ECH”的明确提示（上游 #6）。
+- 并发 DoH 查询按 (host, record_type) 去重；DoH 缓存与解析缓存加上限（512 条）并淘汰最早过期项。
+- 上游响应命中 Cloudflare 质询特征（`cf-mitigated: challenge`，或 403/429/503 + HTML + cf-ray）时记录 `cf challenge detected` 诊断日志（配合上游 #26 排查）。
 
 ## v0.1.15
 

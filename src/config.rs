@@ -198,125 +198,12 @@ fn marker_matches_current_version(marker_path: &Path) -> bool {
 
 impl AppConfig {
     pub fn migrate_config_if_needed(path: &Path) -> Result<bool> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-
-        let marker_path = version_marker_path(path);
-        if path.exists() && marker_matches_current_version(&marker_path) {
-            return Ok(false);
-        }
-
-        // 首次运行时配置文件还不存在（全新安装，或用户清空了配置目录）。
-        // 这里不能备份不存在的文件：`fs::copy` 会返回 `os error 2`，错误沿 `?`
-        // 一路传到 main；Windows 下 exe 是 windows_subsystem="windows"，stderr
-        // 不可见，表现成"双击 exe 没反应"（上游 #18 / #20 / #26）。
-        // 交给下面的 `fs::write` 直接生成默认配置即可。
-        if !path.exists() {
-            fs::write(path, DEFAULT_APP_CONFIG)
-                .with_context(|| format!("failed to write config {}", path.display()))?;
-            write_version_marker(&marker_path)?;
-            cleanup_legacy_network_profile(path)?;
-            return Ok(true);
-        }
-
-        let backup_path = backup_config_path(path);
-        fs::copy(path, &backup_path).with_context(|| {
-            format!(
-                "failed to back up {} to {}",
-                path.display(),
-                backup_path.display()
-            )
-        })?;
-        fs::write(path, DEFAULT_APP_CONFIG)
-            .with_context(|| format!("failed to write config {}", path.display()))?;
-        write_version_marker(&marker_path)?;
-        cleanup_legacy_network_profile(path)?;
-        Ok(true)
+        let (_config, changed) = load_or_upgrade_config(path)?;
+        Ok(changed)
     }
 
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-
-        let marker_path = version_marker_path(path);
-
-        if path.exists() && !marker_matches_current_version(&marker_path) {
-            let backup_path = backup_config_path(path);
-            fs::copy(path, &backup_path).with_context(|| {
-                format!(
-                    "failed to back up {} to {}",
-                    path.display(),
-                    backup_path.display()
-                )
-            })?;
-            fs::write(path, DEFAULT_APP_CONFIG)
-                .with_context(|| format!("failed to write config {}", path.display()))?;
-            write_version_marker(&marker_path)?;
-            cleanup_legacy_network_profile(path)?;
-            return Ok(default_app_config());
-        }
-
-        if !path.exists() {
-            fs::write(path, DEFAULT_APP_CONFIG)
-                .with_context(|| format!("failed to write config {}", path.display()))?;
-            write_version_marker(&marker_path)?;
-            cleanup_legacy_network_profile(path)?;
-            return Ok(default_app_config());
-        }
-
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config {}", path.display()))?;
-
-        if let Ok(config) = toml::from_str::<AppConfig>(&content) {
-            cleanup_legacy_network_profile(path)?;
-            return Ok(config);
-        }
-
-        let legacy: LegacyMainConfig = toml::from_str(&content)
-            .with_context(|| format!("failed to parse config {}", path.display()))?;
-        let legacy_network = load_legacy_network_profile(path)?;
-        let defaults = default_app_config();
-        let config = AppConfig {
-            listen_host: legacy.listen_host,
-            hosts_ip: legacy.hosts_ip,
-            http_port: legacy.http_port,
-            https_port: legacy.https_port,
-            upstream: legacy.upstream,
-            fake_sni: legacy.fake_sni,
-            doh_endpoints: legacy_network
-                .as_ref()
-                .map(|value| value.doh_endpoints.clone())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(default_doh_endpoints),
-            managed_prefer_ipv6: default_managed_prefer_ipv6(),
-            dns_hosts: BTreeMap::new(),
-            edge_node: None,
-            proxy_domains: legacy_network
-                .as_ref()
-                .map(|value| value.proxy_domains.clone())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(default_proxy_domains),
-            hosts_domains: defaults.hosts_domains,
-            certificate_domains: legacy_network
-                .as_ref()
-                .map(|value| value.certificate_domains.clone())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(default_certificate_domains),
-            ca_common_name: legacy.ca_common_name,
-            server_common_name: legacy.server_common_name,
-            autostart: false,
-            close_behavior: default_close_behavior(),
-        };
-
-        let serialized =
-            toml::to_string_pretty(&config).context("failed to serialize migrated config")?;
-        fs::write(path, serialized)
-            .with_context(|| format!("failed to rewrite config {}", path.display()))?;
-        cleanup_legacy_network_profile(path)?;
+        let (config, _changed) = load_or_upgrade_config(path)?;
         Ok(config)
     }
 
@@ -379,6 +266,117 @@ impl AppConfig {
             .map(str::trim)
             .filter(|value| !value.is_empty())
     }
+}
+
+/// 读取配置文件，并在版本标记变化时做**保留用户设置**的升级。
+///
+/// 返回 `(配置, 是否写入/升级过)`。版本标记取构建的 git hash，因此每次升级
+/// 都会变化；此前实现会在标记不匹配时先备份、再把配置整份重置为默认值，
+/// 用户手改的 `listen_host` / 自定义域名 / DoH 等会被静默覆盖（上游 #5）。
+/// 现在的行为：
+///
+/// 1. 配置不存在：生成默认配置（解决首跑崩溃 #18 / #20）。
+/// 2. 配置存在、标记过期：先备份到 `.bak`；能按当前 schema 解析就保留原内容，
+///    只刷新版本标记；无法解析时再尝试旧版 schema 转换；都失败才退回默认配置
+///    （此时已有备份）。
+fn load_or_upgrade_config(path: &Path) -> Result<(AppConfig, bool)> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+
+    let marker_path = version_marker_path(path);
+    if !path.exists() {
+        fs::write(path, DEFAULT_APP_CONFIG)
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+        write_version_marker(&marker_path)?;
+        cleanup_legacy_network_profile(path)?;
+        return Ok((default_app_config(), true));
+    }
+
+    let marker_current = marker_matches_current_version(&marker_path);
+    if !marker_current {
+        let backup_path = backup_config_path(path);
+        fs::copy(path, &backup_path).with_context(|| {
+            format!(
+                "failed to back up {} to {}",
+                path.display(),
+                backup_path.display()
+            )
+        })?;
+    }
+
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("failed to read config {}", path.display()))?;
+
+    if let Ok(config) = toml::from_str::<AppConfig>(&content) {
+        // 当前 schema 可解析：保留用户配置，仅刷新版本标记。
+        if !marker_current {
+            write_version_marker(&marker_path)?;
+        }
+        cleanup_legacy_network_profile(path)?;
+        return Ok((config, !marker_current));
+    }
+
+    match convert_legacy_config(path, &content) {
+        Ok(config) => {
+            let serialized =
+                toml::to_string_pretty(&config).context("failed to serialize migrated config")?;
+            fs::write(path, serialized)
+                .with_context(|| format!("failed to rewrite config {}", path.display()))?;
+            write_version_marker(&marker_path)?;
+            cleanup_legacy_network_profile(path)?;
+            Ok((config, true))
+        }
+        Err(error) if marker_current => Err(error)
+            .with_context(|| format!("failed to parse config {}", path.display())),
+        Err(_) => {
+            // 配置损坏且版本已过期：此时已备份过旧文件，退回默认配置保证能启动。
+            fs::write(path, DEFAULT_APP_CONFIG)
+                .with_context(|| format!("failed to write config {}", path.display()))?;
+            write_version_marker(&marker_path)?;
+            cleanup_legacy_network_profile(path)?;
+            Ok((default_app_config(), true))
+        }
+    }
+}
+
+fn convert_legacy_config(path: &Path, content: &str) -> Result<AppConfig> {
+    let legacy: LegacyMainConfig = toml::from_str(content)
+        .with_context(|| format!("failed to parse config {}", path.display()))?;
+    let legacy_network = load_legacy_network_profile(path)?;
+    let defaults = default_app_config();
+    Ok(AppConfig {
+        listen_host: legacy.listen_host,
+        hosts_ip: legacy.hosts_ip,
+        http_port: legacy.http_port,
+        https_port: legacy.https_port,
+        upstream: legacy.upstream,
+        fake_sni: legacy.fake_sni,
+        doh_endpoints: legacy_network
+            .as_ref()
+            .map(|value| value.doh_endpoints.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(default_doh_endpoints),
+        managed_prefer_ipv6: default_managed_prefer_ipv6(),
+        dns_hosts: BTreeMap::new(),
+        edge_node: None,
+        proxy_domains: legacy_network
+            .as_ref()
+            .map(|value| value.proxy_domains.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(default_proxy_domains),
+        hosts_domains: defaults.hosts_domains,
+        certificate_domains: legacy_network
+            .as_ref()
+            .map(|value| value.certificate_domains.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(default_certificate_domains),
+        ca_common_name: legacy.ca_common_name,
+        server_common_name: legacy.server_common_name,
+        autostart: false,
+        close_behavior: default_close_behavior(),
+    })
 }
 
 fn load_legacy_network_profile(path: &Path) -> Result<Option<LegacyNetworkProfile>> {
@@ -512,7 +510,7 @@ server_common_name = "linux.do"
     }
 
     #[test]
-    fn load_or_create_resets_to_defaults_on_version_mismatch_and_keeps_backup() {
+    fn load_or_create_preserves_config_on_version_mismatch_and_keeps_backup() {
         let root = create_test_dir("upgrade-overwrite");
         let config_path = root.join("linuxdo-accelerator.toml");
         let legacy = r#"
@@ -534,29 +532,32 @@ server_common_name = "linux.do"
         let backup = std::fs::read_to_string(backup_config_path(&config_path)).unwrap();
         let marker = std::fs::read_to_string(version_marker_path(&config_path)).unwrap();
 
-        assert_eq!(on_disk, DEFAULT_APP_CONFIG);
+        // 版本升级保留用户配置，不再整份重置（上游 #5）。
+        assert_eq!(on_disk, legacy);
         assert_eq!(backup, legacy);
         assert_eq!(marker, CURRENT_CONFIG_VERSION);
-        assert_eq!(config.listen_host, "127.211.73.84");
+        assert_eq!(config.listen_host, "127.0.0.1");
+        assert_eq!(config.doh_endpoints, vec!["https://example.test/dns-query"]);
 
         cleanup_test_dir(&root);
     }
 
     #[test]
-    fn load_or_create_resets_to_defaults_when_marker_is_missing() {
+    fn load_or_create_preserves_config_when_marker_is_missing() {
         let root = create_test_dir("upgrade-no-marker");
         let config_path = root.join("linuxdo-accelerator.toml");
         let legacy = "listen_host = \"127.0.0.1\"\n";
         std::fs::write(&config_path, legacy).unwrap();
 
-        let _ = AppConfig::load_or_create(&config_path).unwrap();
+        let config = AppConfig::load_or_create(&config_path).unwrap();
 
         let on_disk = std::fs::read_to_string(&config_path).unwrap();
         let backup = std::fs::read_to_string(backup_config_path(&config_path)).unwrap();
         let marker = std::fs::read_to_string(version_marker_path(&config_path)).unwrap();
-        assert_eq!(on_disk, DEFAULT_APP_CONFIG);
+        assert_eq!(on_disk, legacy);
         assert_eq!(backup, legacy);
         assert_eq!(marker, CURRENT_CONFIG_VERSION);
+        assert_eq!(config.listen_host, "127.0.0.1");
 
         cleanup_test_dir(&root);
     }
@@ -620,7 +621,7 @@ server_common_name = "linux.do"
         cleanup_test_dir(&root);
     }
 
-    /// 已有配置但版本标记缺失时仍然要备份旧文件再升级，不能把备份逻辑一起丢掉。
+    /// 已有配置但版本标记缺失时仍然要备份旧文件；升级保留用户设置，只刷新标记。
     #[test]
     fn migrate_config_still_backs_up_existing_outdated_config() {
         let root = create_test_dir("migrate-existing-outdated");
@@ -637,7 +638,34 @@ server_common_name = "linux.do"
         );
         assert_eq!(
             std::fs::read_to_string(&config_path).unwrap(),
+            legacy
+        );
+
+        cleanup_test_dir(&root);
+    }
+
+    /// 配置损坏且版本已过期：先备份，再退回默认配置，避免程序卡死无法启动。
+    #[test]
+    fn migrate_config_falls_back_to_defaults_for_unparseable_config() {
+        let root = create_test_dir("migrate-unparseable");
+        let config_path = root.join("linuxdo-accelerator.toml");
+        let broken = "listen_host = \n";
+        std::fs::write(&config_path, broken).unwrap();
+
+        let migrated = AppConfig::migrate_config_if_needed(&config_path).unwrap();
+
+        assert!(migrated);
+        assert_eq!(
+            std::fs::read_to_string(backup_config_path(&config_path)).unwrap(),
+            broken
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
             DEFAULT_APP_CONFIG
+        );
+        assert_eq!(
+            std::fs::read_to_string(version_marker_path(&config_path)).unwrap(),
+            CURRENT_CONFIG_VERSION
         );
 
         cleanup_test_dir(&root);

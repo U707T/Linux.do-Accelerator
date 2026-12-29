@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -17,8 +18,7 @@ pub fn apply_hosts(config: &AppConfig, paths: &AppPaths) -> Result<()> {
 
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
         let backup_baseline = backup_baseline_content(&original);
         ensure_hosts_backup(paths, &path, &backup_baseline)?;
         let content = render_managed_hosts(&original, config);
@@ -38,8 +38,15 @@ pub fn hosts_are_applied(config: &AppConfig) -> Result<bool> {
 
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        // 只读检查不做写操作：hosts 缺失时按“未应用”处理，等开始加速时再重建。
+        let original = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == ErrorKind::NotFound => windows_hosts_template(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read hosts file {}", path.display()));
+            }
+        };
         Ok(render_managed_hosts(&original, config) == original)
     }
 }
@@ -48,8 +55,7 @@ pub fn remove_hosts(_paths: &AppPaths) -> Result<()> {
 
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
         let stripped = strip_managed_block(&original);
 
         if stripped == original {
@@ -66,8 +72,7 @@ pub fn backup_hosts_file(paths: &AppPaths) -> Result<()> {
 
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
         let backup_baseline = backup_baseline_content(&original);
         ensure_hosts_backup(paths, &path, &backup_baseline)
     }
@@ -77,8 +82,7 @@ pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
 
     {
         let path = hosts_path();
-        let original = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read hosts file {}", path.display()))?;
+        let original = read_hosts_for_update(&path)?;
 
         // 完整恢复会覆盖当前 hosts，因此使用首次备份作为明确回滚点。
         restore_hosts_from_backup(paths, &path, &original)?;
@@ -91,6 +95,53 @@ pub fn validate_hosts_backup_file(paths: &AppPaths) -> Result<()> {
     {
         validate_hosts_backup(paths, &hosts_path())
     }
+}
+
+/// 读取 hosts；文件不存在时用系统默认模板重建（上游 #16）。
+///
+/// Windows 的 `etc\hosts` 可能被优化/清理工具删掉，之后的写入、备份、
+/// `snapshot_file_attributes` 都会因 `os error 2` 失败。这里先按微软默认模板
+/// 建回文件，再交给原有流程。
+fn read_hosts_for_update(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let template = windows_hosts_template();
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            fs::write(path, &template)
+                .with_context(|| format!("failed to recreate hosts file {}", path.display()))?;
+            Ok(template)
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to read hosts file {}", path.display())),
+    }
+}
+
+/// 微软默认 hosts 内容（用于文件被删除后的重建）。
+fn windows_hosts_template() -> String {
+    [
+        "# Copyright (c) 1993-2009 Microsoft Corp.",
+        "#",
+        "# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.",
+        "#",
+        "# This file contains the mappings of IP addresses to host names. Each",
+        "# entry should be kept on an individual line. The IP address should",
+        "# be placed in the first column followed by the corresponding host name.",
+        "# The IP address and the host name should be separated by at least one",
+        "# space.",
+        "#",
+        "# Additionally, comments (such as these) may be inserted on individual",
+        "# lines or following the machine name denoted by a '#' symbol.",
+        "#",
+        "# localhost name resolution is handled within DNS itself.",
+        "#\t127.0.0.1       localhost",
+        "#\t::1             localhost",
+        "",
+    ]
+    .join("\r\n")
 }
 
 fn render_managed_hosts(original: &str, config: &AppConfig) -> String {
@@ -231,7 +282,7 @@ fn hosts_path() -> PathBuf {
 mod tests {
     use super::{
         backup_baseline_content, render_managed_hosts, strip_conflicting_host_entries,
-        strip_managed_block,
+        read_hosts_for_update, strip_managed_block, windows_hosts_template,
     };
     use crate::config::AppConfig;
     use std::collections::HashSet;
@@ -305,6 +356,23 @@ mod tests {
 
         let backup = backup_baseline_content(&content);
         assert_eq!(backup, "127.0.0.1 localhost\n1.1.1.1 example.com");
+    }
+
+    /// 上游 #16：hosts 文件被删掉后，写入流程应自动按默认模板重建它。
+    #[test]
+    fn read_hosts_for_update_recreates_missing_file() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("linuxdo-hosts-recreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("hosts");
+        assert!(!path.exists());
+
+        let content = read_hosts_for_update(&path).unwrap();
+
+        assert!(path.exists());
+        assert_eq!(content, windows_hosts_template());
+        assert!(content.contains("127.0.0.1") && content.contains("localhost"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

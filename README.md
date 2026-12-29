@@ -311,9 +311,16 @@ cargo packager --release
 
 并非所有 DoH 都支持 `type=HTTPS` 查询（例如 `223.5.5.5` 的阿里 DoH 只支持 A/AAAA）。本项目依赖 HTTPS RR 里的 ECH 配置，请使用支持 HTTPS RR 的 DoH。遇到 400 时先换一个 DoH 端点。
 
-### 修改了配置，重启后又变回默认了？
+失败的 DoH 端点会被暂时跳过 60 秒再自动重试，不会每个请求都去撞一次坏端点；
+日志里会出现 `returned HTTP 400 for type=HTTPS` 或 `failed recently, cooling down` 之类的提示。
 
-当前版本在配置版本标记缺失或与本次构建不一致时，会先备份旧文件（`linuxdo-accelerator.toml.bak`）再重置为默认配置。升级后如果发现设置被覆盖，可以从 `.bak` 中恢复你手改的字段。
+### 升级后配置会被覆盖吗？
+
+不会。升级时会先把旧配置备份到 `linuxdo-accelerator.toml.bak`，只要配置还能解析就保留你的设置，只刷新版本标记；只有在配置文件损坏到无法解析时才会退回默认配置（此时 `.bak` 里是升级前的内容）。
+
+### 日志里出现 `cf challenge detected` 是什么？
+
+说明上游返回了 Cloudflare 质询相关的响应（`cf-mitigated: challenge`，或 403/429/503 的 HTML 且带 `cf-ray`）。这通常表示当前出口被 Cloudflare 要求验证；日志会带上 `cf-ray`、状态码和 content-type 供排查。如果浏览器卡在验证循环，请把 `operations.log` 中这一行附在反馈里。
 
 ### 启动失败 / 没有任何界面
 

@@ -25,7 +25,7 @@ use rustls::crypto::{aws_lc_rs, ring};
 use rustls::pki_types::{EchConfigListBytes, ServerName};
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -47,6 +47,11 @@ struct AppState {
     upstream_tls_connector: TlsConnector,
     resolve_cache: RwLock<HashMap<ResolveCacheKey, CachedResolvedUpstream>>,
     doh_cache: RwLock<HashMap<DohCacheKey, CachedDohAnswers>>,
+    /// 最近失败的 DoH 端点 -> 冷却到期时间。失败的端点短期内跳过，避免每个
+    /// 请求都先撞一遍坏端点（例如不支持 HTTPS RR 的 DoH，见上游 #6）。
+    doh_endpoint_cooldown: RwLock<HashMap<String, Instant>>,
+    /// 同一个 (host, record_type) 的并发 DoH 查询共享一把锁，避免重复请求。
+    doh_inflight: RwLock<HashMap<DohCacheKey, Arc<AsyncMutex<()>>>>,
     preferred_upstream_addr: RwLock<HashMap<ResolveCacheKey, SocketAddr>>,
     upstream_h2_pool: RwLock<HashMap<H2PoolKey, client_http2::SendRequest<Full<Bytes>>>>,
 }
@@ -120,6 +125,9 @@ const FALLBACK_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(300);
 const DOH_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const DOH_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const DOH_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(60);
+const DOH_CACHE_MAX_ENTRIES: usize = 512;
+const RESOLVE_CACHE_MAX_ENTRIES: usize = 512;
 
 pub async fn run_proxy(
     config: AppConfig,
@@ -149,6 +157,8 @@ pub async fn run_proxy(
         upstream_tls_connector: TlsConnector::from(Arc::new(upstream_tls_config)),
         resolve_cache: RwLock::new(HashMap::new()),
         doh_cache: RwLock::new(HashMap::new()),
+        doh_endpoint_cooldown: RwLock::new(HashMap::new()),
+        doh_inflight: RwLock::new(HashMap::new()),
         preferred_upstream_addr: RwLock::new(HashMap::new()),
         upstream_h2_pool: RwLock::new(HashMap::new()),
     });
@@ -471,6 +481,15 @@ async fn dispatch_upstream_request(
                         response.negotiated_protocol, status, cf_ray, content_type
                     ),
                 );
+                if let Some(detail) = describe_cf_challenge(status, response.response.headers()) {
+                    let message = format!(
+                        "cf challenge detected: {detail} status={status} cf-ray={cf_ray} content-type={content_type}"
+                    );
+                    log_upstream_debug(state, request_host, path_and_query, &message);
+                    eprintln!(
+                        "upstream {request_host} {message}（上游 #26：若浏览器卡在验证循环，请附 operations.log 中这一行）"
+                    );
+                }
                 return Ok(response);
             }
             Err(error) => {
@@ -928,19 +947,72 @@ async fn doh_query(state: &AppState, host: &str, record_type: &str) -> Result<Ve
         return Ok(cached);
     }
 
+    // 并发去重：同一 (host, record_type) 的查询在同一把异步锁上串行化，
+    // 后来的请求拿到锁后先复查缓存，避免重复打 DoH。
+    let lock = {
+        let mut inflight = state.doh_inflight.write().await;
+        inflight
+            .entry(cache_key.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    };
+    let result = {
+        let _guard = lock.lock().await;
+        match read_cached_doh_answers(state, &cache_key).await {
+            Some(cached) => Ok(cached),
+            None => doh_query_network(state, host, record_type, cache_key.clone()).await,
+        }
+    };
+    {
+        let mut inflight = state.doh_inflight.write().await;
+        // 只剩 map 与当前变量两个引用时说明没有等待者，可以清理。
+        if Arc::strong_count(&lock) == 2 {
+            inflight.remove(&cache_key);
+        }
+    }
+    result
+}
+
+async fn doh_query_network(
+    state: &AppState,
+    host: &str,
+    record_type: &str,
+    cache_key: DohCacheKey,
+) -> Result<Vec<DohAnswer>> {
     if state.config.doh_endpoints.is_empty() {
         anyhow::bail!("DoH 不可用，请在配置中自行更换 DoH：未配置 DoH 端点");
     }
 
+    let now = Instant::now();
+    let cooldown_snapshot = state.doh_endpoint_cooldown.read().await.clone();
     let mut last_error = None;
     for endpoint in &state.config.doh_endpoints {
+        if cooldown_snapshot
+            .get(endpoint)
+            .is_some_and(|until| *until > now)
+        {
+            eprintln!(
+                "DoH query {record_type} {host} skipping {endpoint} (failed recently, cooling down)"
+            );
+            last_error = Some(anyhow::anyhow!(
+                "DoH 不可用，请在配置中自行更换 DoH：{endpoint}: 最近查询失败，{} 秒内暂时跳过",
+                DOH_ENDPOINT_COOLDOWN.as_secs()
+            ));
+            continue;
+        }
         match doh_query_once(&state.doh_client, endpoint, host, record_type).await {
             Ok(answers) => {
+                state.doh_endpoint_cooldown.write().await.remove(endpoint);
                 write_cached_doh_answers(state, cache_key, answers.clone()).await;
                 return Ok(answers);
             }
             Err(error) => {
                 eprintln!("DoH query {record_type} {host} via {endpoint} failed: {error:#}");
+                state
+                    .doh_endpoint_cooldown
+                    .write()
+                    .await
+                    .insert(endpoint.clone(), Instant::now() + DOH_ENDPOINT_COOLDOWN);
                 last_error = Some(anyhow::anyhow!(
                     "DoH 不可用，请在配置中自行更换 DoH：{endpoint}: {error:#}"
                 ));
@@ -999,14 +1071,26 @@ async fn write_cached_upstream(
         return;
     }
     let mut cache = state.resolve_cache.write().await;
-    cache.retain(|_, entry| Instant::now() < entry.expires_at);
+    let now = Instant::now();
+    cache.retain(|_, entry| now < entry.expires_at);
     cache.insert(
         key,
         CachedResolvedUpstream {
             upstream,
-            expires_at: Instant::now() + ttl,
+            expires_at: now + ttl,
         },
     );
+    if cache.len() > RESOLVE_CACHE_MAX_ENTRIES {
+        let mut by_expiry: Vec<(ResolveCacheKey, Instant)> = cache
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.expires_at))
+            .collect();
+        by_expiry.sort_by_key(|(_, expires_at)| *expires_at);
+        let remove_count = cache.len() - RESOLVE_CACHE_MAX_ENTRIES;
+        for (key, _) in by_expiry.into_iter().take(remove_count) {
+            cache.remove(&key);
+        }
+    }
 }
 
 async fn read_cached_doh_answers(state: &AppState, key: &DohCacheKey) -> Option<Vec<DohAnswer>> {
@@ -1029,14 +1113,26 @@ async fn write_cached_doh_answers(state: &AppState, key: DohCacheKey, answers: V
     }
 
     let mut cache = state.doh_cache.write().await;
-    cache.retain(|_, entry| Instant::now() < entry.expires_at);
+    let now = Instant::now();
+    cache.retain(|_, entry| now < entry.expires_at);
     cache.insert(
         key,
         CachedDohAnswers {
             answers,
-            expires_at: Instant::now() + ttl,
+            expires_at: now + ttl,
         },
     );
+    if cache.len() > DOH_CACHE_MAX_ENTRIES {
+        let mut by_expiry: Vec<(DohCacheKey, Instant)> = cache
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.expires_at))
+            .collect();
+        by_expiry.sort_by_key(|(_, expires_at)| *expires_at);
+        let remove_count = cache.len() - DOH_CACHE_MAX_ENTRIES;
+        for (key, _) in by_expiry.into_iter().take(remove_count) {
+            cache.remove(&key);
+        }
+    }
 }
 
 async fn doh_query_once(
@@ -1051,9 +1147,19 @@ async fn doh_query_once(
         .header("accept", "application/dns-json")
         .send()
         .await
-        .with_context(|| format!("failed DoH request to {endpoint}"))?
-        .error_for_status()
-        .with_context(|| format!("DoH server {endpoint} returned failure status"))?;
+        .with_context(|| format!("failed DoH request to {endpoint}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        if record_type.eq_ignore_ascii_case("HTTPS")
+            && matches!(status.as_u16(), 400 | 404 | 405)
+        {
+            anyhow::bail!(
+                "DoH server {endpoint} returned HTTP {status} for type=HTTPS; \
+                 this endpoint may not support HTTPS RR (needed for ECH), please use another DoH"
+            );
+        }
+        anyhow::bail!("DoH server {endpoint} returned failure status: {status}");
+    }
 
     let payload = response
         .text()
@@ -1598,6 +1704,30 @@ fn simple_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// 判断上游响应是否像 Cloudflare 质询，并返回用于日志的摘要。
+///
+/// 参考 CFluxDo 的 CfChallengeClassifier：`cf-mitigated: challenge` 是 CF 的
+/// 权威信号；没有该头时，只在 403/429/503 + HTML + 有 cf-ray 时视为可疑质询。
+/// 上游 #26 是“上游 200/ECH 正常但浏览器卡在质询循环”，这类问题必须先拿到
+/// cf-ray / cf-mitigated / content-type 才能定位，所以这里只记录，不改响应。
+fn describe_cf_challenge(status: StatusCode, headers: &HeaderMap) -> Option<String> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if let Some(mitigated) = header("cf-mitigated") {
+        if mitigated.to_ascii_lowercase().contains("challenge") {
+            return Some(format!("cf-mitigated={mitigated}"));
+        }
+    }
+    if matches!(status.as_u16(), 403 | 429 | 503) {
+        let content_type = header("content-type").unwrap_or("");
+        if content_type.to_ascii_lowercase().contains("text/html") && header("cf-ray").is_some() {
+            return Some(format!(
+                "status={status} content-type={content_type} cf-ray present"
+            ));
+        }
+    }
+    None
+}
+
 /// 端口绑定失败的上下文：在 Windows 上附带占用该端口的进程（上游 #10）。
 fn bind_error_context(prefix: &str, address: &str, port: u16) -> String {
     match crate::platform::describe_tcp_port_owner(port) {
@@ -1714,5 +1844,37 @@ mod tests {
     #[test]
     fn rejects_unparseable_https_format() {
         assert!(parse_https_answer("this is not an HTTPS RR").is_err());
+    }
+
+    #[test]
+    fn detects_cf_challenge_from_mitigated_header() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("cf-mitigated", http::HeaderValue::from_static("challenge"));
+        assert!(describe_cf_challenge(http::StatusCode::OK, &headers).is_some());
+    }
+
+    #[test]
+    fn detects_html_challenge_candidate_by_status_and_cf_ray() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            http::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert("cf-ray", http::HeaderValue::from_static("abc123-FRA"));
+        assert!(describe_cf_challenge(http::StatusCode::FORBIDDEN, &headers).is_some());
+        // 200 的普通 HTML 不当作质询。
+        assert!(describe_cf_challenge(http::StatusCode::OK, &headers).is_none());
+    }
+
+    #[test]
+    fn ignores_non_html_403_and_plain_ok() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            http::HeaderValue::from_static("application/json"),
+        );
+        headers.insert("cf-ray", http::HeaderValue::from_static("abc123-FRA"));
+        assert!(describe_cf_challenge(http::StatusCode::FORBIDDEN, &headers).is_none());
+        assert!(describe_cf_challenge(http::StatusCode::OK, &http::HeaderMap::new()).is_none());
     }
 }
