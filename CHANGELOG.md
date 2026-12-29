@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.0.1-rc.1
 
 - 修复全新安装时 `migrate_config_if_needed` 在配置文件不存在时仍尝试备份，导致 `os error 2` 并静默退出的问题（上游 #18 / #20 / #26）。
 - 修复便携版（hash 命名 exe）提示 `failed to locate CLI binary` 的问题；现在当前可执行文件即可作为 CLI 二进制（上游 #21）。
