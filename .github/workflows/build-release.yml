@@ -104,3 +104,6 @@ jobs:
           files: |
             release-artifacts/**/dist/**
           generate_release_notes: true
+          # vX.Y.Z-rc.N / -beta.N 等带后缀的 tag 作为预发布，不设为 latest。
+          prerelease: ${{ contains(github.event.inputs.release_tag || github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.event.inputs.release_tag || github.ref_name, '-') }}
