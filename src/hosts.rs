@@ -3,12 +3,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::config::AppConfig;
 use crate::hosts_store::{
-    clear_hosts_backup, ensure_hosts_backup, restore_hosts_from_backup, validate_hosts_backup,
-    write_hosts_content,
+    BackupState, backup_state, clear_hosts_backup, ensure_hosts_backup,
+    restore_hosts_from_backup, validate_hosts_backup, write_hosts_content,
 };
 use crate::paths::AppPaths;
 
@@ -84,6 +84,19 @@ pub fn restore_hosts_file(paths: &AppPaths) -> Result<()> {
     {
         let path = hosts_path();
         let original = read_hosts_for_update(&path)?;
+
+        // 正常停止或上一次 restore-hosts 成功后基线会被清除。此时只要当前
+        // hosts 已经没有本程序的 marker block，恢复就是幂等的无操作。
+        if matches!(backup_state(paths), BackupState::Missing)
+            && strip_managed_block(&original) == original
+        {
+            return Ok(());
+        }
+        if matches!(backup_state(paths), BackupState::Missing) {
+            bail!(
+                "hosts backup is unavailable; cannot restore a hosts file that still contains the managed block"
+            );
+        }
 
         // 完整恢复会覆盖当前 hosts，因此使用首次备份作为明确回滚点。
         restore_hosts_from_backup(paths, &path, &original)?;

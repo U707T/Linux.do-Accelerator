@@ -154,7 +154,7 @@ cargo run --bin linuxdo-accelerator -- backup-hosts
 cargo run --bin linuxdo-accelerator -- restore-hosts
 ```
 
-> `backup-hosts` 默认只创建**首次基线备份**，不会覆盖已有备份。
+> `backup-hosts` 默认只创建**首次基线备份**，不会覆盖已有备份；正常恢复成功后旧基线会被清除，下次启动重新建立。
 > `clean-hosts` / `restore-hosts` 仅适合在加速服务已停止时使用；
 > 如果目标是“尽量完整回到初始状态”，优先使用 `cleanup`。
 
@@ -303,7 +303,7 @@ cargo packager --release
 
 - 首次写入系统 `hosts` 前，会在 `runtime` 目录自动创建完整备份
 - `clean-hosts` 只删除 `linuxdo-accelerator` 自己维护的 marker block
-- `restore-hosts` 会用完整备份覆盖当前 `hosts`，适合停止使用后的显式恢复
+- `restore-hosts` 会用当前保存的完整备份覆盖 `hosts`，恢复成功后会清除该基线；正常停止后 `hosts` 已恢复，此时再执行它是幂等的无操作
 - `cleanup` 会优先尝试恢复首次接管前的完整备份；如果完整备份缺失、损坏、状态异常或恢复失败，会退化为仅清理 marker block；遇到损坏 / 异常备份时还会顺带清掉失效备份，避免后续继续卡在错误状态
 - Windows 下会在写入前自动处理 `hosts` 的只读属性，并在写入后恢复原始文件属性
 - Windows 下对 `hosts` 原子替换增加了共享冲突重试，降低杀软 / 系统进程短暂占用导致的恢复失败概率
