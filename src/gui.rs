@@ -25,7 +25,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::autostart;
 use crate::branding;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CloseBehavior};
 #[cfg(target_os = "windows")]
 use crate::paths::AppPaths;
 use crate::platform::run_elevated;
@@ -1076,6 +1076,10 @@ struct AcceleratorApp {
     logo: egui::TextureHandle,
     autostart_enabled: bool,
     autostart_pending: bool,
+    /// 为 true 时放行窗口关闭请求（托盘菜单"退出程序"、`close_behavior = "exit"`）。
+    allow_close: bool,
+    #[cfg(target_os = "windows")]
+    tray_tooltip: String,
     #[cfg(target_os = "linux")]
     hidden_to_tray: bool,
     #[cfg(target_os = "linux")]
@@ -1144,6 +1148,8 @@ impl Drop for TrayState {
 #[derive(Debug, Clone, Copy)]
 enum TrayCommand {
     Restore,
+    Start,
+    Stop,
     Quit,
 }
 
@@ -1217,6 +1223,9 @@ impl AcceleratorApp {
             logo,
             autostart_enabled,
             autostart_pending: auto_start,
+            allow_close: false,
+            #[cfg(target_os = "windows")]
+            tray_tooltip: String::new(),
             #[cfg(target_os = "linux")]
             hidden_to_tray: false,
             #[cfg(target_os = "linux")]
@@ -1900,6 +1909,7 @@ impl AcceleratorApp {
                 columns[1].spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 self.render_config_panel(&mut columns[1]);
                 self.render_autostart_panel(&mut columns[1]);
+                self.render_close_behavior_panel(&mut columns[1]);
                 self.render_project_panel(&mut columns[1]);
                 self.render_tips_panel(&mut columns[1]);
             });
@@ -1909,8 +1919,57 @@ impl AcceleratorApp {
             self.render_scope_panel(ui);
             self.render_config_panel(ui);
             self.render_autostart_panel(ui);
+            self.render_close_behavior_panel(ui);
             self.render_project_panel(ui);
             self.render_tips_panel(ui);
+        }
+    }
+
+    fn render_close_behavior_panel(&mut self, ui: &mut egui::Ui) {
+        panel_frame(
+            egui::Color32::from_rgb(22, 26, 32),
+            egui::Color32::from_rgb(50, 56, 64),
+        )
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("关闭窗口行为")
+                    .font(FontId::proportional(13.0))
+                    .strong()
+                    .color(egui::Color32::from_rgb(243, 179, 74)),
+            );
+            ui.add_space(6.0);
+
+            let mut hide_to_tray = self.config.close_behavior == CloseBehavior::Tray;
+            let toggle = ui.add_enabled(
+                !self.busy,
+                egui::Checkbox::new(&mut hide_to_tray, "关闭窗口时缩到托盘，后台继续加速"),
+            );
+            self.register_drag_blocker(toggle.rect);
+            if toggle.changed() {
+                self.set_close_behavior(if hide_to_tray {
+                    CloseBehavior::Tray
+                } else {
+                    CloseBehavior::Exit
+                });
+            }
+            ui.add_space(4.0);
+            subtle_note(
+                ui,
+                "不勾选时，点窗口的 X / Alt+F4 会直接退出程序并停止加速。托盘菜单里的「退出程序」始终是直接退出。",
+            );
+        });
+    }
+
+    fn set_close_behavior(&mut self, behavior: CloseBehavior) {
+        if self.config.close_behavior == behavior {
+            return;
+        }
+        self.config.close_behavior = behavior;
+        match self.save_current_config() {
+            Ok(()) => self.feedback = format!("关闭窗口行为已设为：{}", behavior.label()),
+            Err(error) => {
+                self.feedback = format!("保存配置失败: {}", format_error_chain(&error));
+            }
         }
     }
 
@@ -2487,6 +2546,53 @@ impl AcceleratorApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 
+    /// 拦截窗口关闭请求（标题栏 X、Alt+F4、任务栏关闭）：
+    /// 默认取消关闭并缩到托盘，让加速在后台继续；设置 `close_behavior = "exit"` 时放行。
+    ///
+    /// 此前没有这一步：X 直接退出，而 daemon 是 ui-managed，UI 租约 8 秒后
+    /// watchdog 会把加速关掉，于是"关窗口 = 停加速"（上游 #12 / #17）。
+    #[cfg(target_os = "windows")]
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.allow_close {
+            return;
+        }
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if !close_requested {
+            return;
+        }
+        match self.config.close_behavior {
+            CloseBehavior::Tray => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.minimize_to_tray(ctx);
+            }
+            CloseBehavior::Exit => {}
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn handle_close_request(&mut self, _ctx: &egui::Context) {}
+
+    /// 托盘悬停提示跟随加速状态更新（只在文字变化时写一次）。
+    #[cfg(target_os = "windows")]
+    fn update_tray_tooltip(&mut self) {
+        let state = if self.busy {
+            "处理中…"
+        } else if self.status.running {
+            "加速中"
+        } else {
+            "已停止"
+        };
+        let tooltip = format!("Linux.do Accelerator · {state}");
+        if tooltip == self.tray_tooltip {
+            return;
+        }
+        if let Some(tray) = &self.tray {
+            if tray.tray_icon.set_tooltip(Some(tooltip.clone())).is_ok() {
+                self.tray_tooltip = tooltip;
+            }
+        }
+    }
+
     fn touch_ui_lease(&self) -> Result<()> {
         let paths = service::resolve_paths(Some(self.config_path.clone()))?;
         state::touch_ui_lease(&paths, std::process::id())
@@ -2535,7 +2641,19 @@ impl AcceleratorApp {
         while let Ok(command) = self.tray_rx.try_recv() {
             match command {
                 TrayCommand::Restore => self.restore_from_tray(ctx),
+                TrayCommand::Start => {
+                    // 托盘菜单里点启停时先把窗口唤回：隐藏窗口后 eframe 不再出帧，
+                    // 命令要等窗口恢复才会被处理。
+                    self.restore_from_tray(ctx);
+                    self.trigger_action(GuiAction::Start);
+                }
+                TrayCommand::Stop => {
+                    self.restore_from_tray(ctx);
+                    self.trigger_action(GuiAction::Stop);
+                }
                 TrayCommand::Quit => {
+                    // 放行这次关闭：allow_close 让 handle_close_request 不再拦截。
+                    self.allow_close = true;
                     #[cfg(target_os = "windows")]
                     if let Some(tray) = &self.tray {
                         let _ = tray.tray_icon.set_visible(false);
@@ -2645,6 +2763,7 @@ impl AcceleratorApp {
 
 impl eframe::App for AcceleratorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             self.poll_tray_events(ctx);
@@ -2653,6 +2772,8 @@ impl eframe::App for AcceleratorApp {
         self.sync_minimize_to_tray(ctx);
 
         self.poll_action();
+        #[cfg(target_os = "windows")]
+        self.update_tray_tooltip();
         self.drag_blockers.clear();
 
         let repaint_interval = self.repaint_interval();
@@ -3740,9 +3861,18 @@ fn build_windows_tray_state(
 
     let menu = Menu::new();
     let show_item = MenuItem::with_id("tray-show", "打开窗口", true, None);
+    let start_item = MenuItem::with_id("tray-start", "开始加速", true, None);
+    let stop_item = MenuItem::with_id("tray-stop", "停止加速", true, None);
     let quit_item = MenuItem::with_id("tray-quit", "退出程序", true, None);
     if menu
-        .append_items(&[&show_item, &PredefinedMenuItem::separator(), &quit_item])
+        .append_items(&[
+            &show_item,
+            &PredefinedMenuItem::separator(),
+            &start_item,
+            &stop_item,
+            &PredefinedMenuItem::separator(),
+            &quit_item,
+        ])
         .is_err()
     {
         return (None, event_rx);
@@ -3766,6 +3896,8 @@ fn build_windows_tray_state(
     let _ = tray_icon.set_visible(false);
 
     let show_id = show_item.id().clone();
+    let start_id = start_item.id().clone();
+    let stop_id = stop_item.id().clone();
     let quit_id = quit_item.id().clone();
     let event_tx_click = event_tx.clone();
     let ctx_menu = ctx.clone();
@@ -3781,11 +3913,14 @@ fn build_windows_tray_state(
         }
         if event.id == show_id {
             let _ = event_tx.send(TrayCommand::Restore);
-            ctx_menu.request_repaint();
+        } else if event.id == start_id {
+            let _ = event_tx.send(TrayCommand::Start);
+        } else if event.id == stop_id {
+            let _ = event_tx.send(TrayCommand::Stop);
         } else if event.id == quit_id {
             let _ = event_tx.send(TrayCommand::Quit);
-            ctx_menu.request_repaint();
         }
+        ctx_menu.request_repaint();
     }));
 
     TrayIconEvent::set_event_handler(Some(move |event| match event {

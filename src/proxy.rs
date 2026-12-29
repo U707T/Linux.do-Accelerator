@@ -170,7 +170,13 @@ async fn run_http_redirect(
     let address = format!("{}:{}", state.config.listen_host, state.config.http_port);
     let listener = TcpListener::bind(&address)
         .await
-        .with_context(|| format!("failed to bind HTTP listener on {address}"))?;
+        .with_context(|| {
+            bind_error_context(
+                "failed to bind HTTP listener",
+                &address,
+                state.config.http_port,
+            )
+        })?;
 
     println!("http redirect listening on http://{address}");
 
@@ -223,7 +229,13 @@ async fn run_https_proxy(
     let address = format!("{}:{}", state.config.listen_host, state.config.https_port);
     let listener = TcpListener::bind(&address)
         .await
-        .with_context(|| format!("failed to bind HTTPS listener on {address}"))?;
+        .with_context(|| {
+            bind_error_context(
+                "failed to bind HTTPS listener",
+                &address,
+                state.config.https_port,
+            )
+        })?;
 
     println!("https proxy listening on https://{address}");
 
@@ -1586,6 +1598,14 @@ fn simple_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// 端口绑定失败的上下文：在 Windows 上附带占用该端口的进程（上游 #10）。
+fn bind_error_context(prefix: &str, address: &str, port: u16) -> String {
+    match crate::platform::describe_tcp_port_owner(port) {
+        Some(owner) => format!("{prefix} on {address}（{owner}）"),
+        None => format!("{prefix} on {address}"),
+    }
+}
+
 fn load_certificates(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = BufReader::new(file);
@@ -1696,4 +1716,3 @@ mod tests {
         assert!(parse_https_answer("this is not an HTTPS RR").is_err());
     }
 }
-

@@ -151,6 +151,104 @@ pub fn prepare_windows_cli_stdio(args: &[OsString]) {
 #[cfg(not(target_os = "windows"))]
 pub fn prepare_windows_cli_stdio<T>(_args: &[T]) {}
 
+/// 启动失败时的原生错误框。
+///
+/// Windows 下 GUI 可执行文件是 `windows_subsystem = "windows"`，stderr 没有任何
+/// 可见去处；首跑失败时用户只能看到"双击没反应"（上游 #18 / #20 / #8）。
+/// 这里用系统 MessageBox 把失败原因直接展示给用户。
+#[cfg(target_os = "windows")]
+pub fn show_fatal_error_dialog(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+    let caption = wide_null("Linux.do Accelerator");
+    let text = wide_null(message);
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_fatal_error_dialog(_message: &str) {}
+
+/// 绑定本地端口失败时，尝试说明是哪个进程占着这个端口（Windows）。
+///
+/// 上游 #10 只看到 `failed to bind HTTP listener on 127.211.73.84:80`，
+/// 不知道被谁占用。这里用 `netstat -ano` 找监听该端口的 PID，再映射到进程名。
+#[cfg(target_os = "windows")]
+pub fn describe_tcp_port_owner(port: u16) -> Option<String> {
+    let output = Command::new("netstat")
+        .args(["-ano", "-p", "tcp"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let suffix = format!(":{port}");
+    let mut owners: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        if columns.len() < 5 || !columns[0].eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        // 第一列协议，第二列本地地址，最后一列 PID；中间状态列可能随系统语言变化，
+        // 所以只认端口和 PID，不依赖状态文本。
+        if !columns[1].ends_with(&suffix) {
+            continue;
+        }
+        let Some(pid) = columns.last().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == 0 || pid == std::process::id() {
+            continue;
+        }
+        let name =
+            windows_process_name_for_pid(pid).unwrap_or_else(|| "未知进程".to_string());
+        let entry = format!("{name}（PID {pid}）");
+        if !owners.contains(&entry) {
+            owners.push(entry);
+        }
+    }
+
+    if owners.is_empty() {
+        None
+    } else {
+        Some(format!("端口 {port} 被 {} 占用", owners.join("、")))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn describe_tcp_port_owner(_port: u16) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_name_for_pid(pid: u32) -> Option<String> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = HandleGuard(snapshot);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while ok != 0 {
+        if entry.th32ProcessID == pid {
+            return Some(windows_process_name(&entry));
+        }
+        ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn open_windows_console_device(name: &str, access: u32) -> HANDLE {
     let wide = wide_null(name);

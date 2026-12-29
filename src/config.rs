@@ -43,6 +43,32 @@ pub struct AppConfig {
     pub server_common_name: String,
     #[serde(default)]
     pub autostart: bool,
+    /// 点击窗口关闭按钮（X / Alt+F4 / 任务栏关闭）时的行为。
+    ///
+    /// 默认缩到托盘，与 README "窗口关闭后后台仍可继续工作" 的承诺一致。
+    /// 用户可以改成 `exit` 直接退出（上游 #12 / #17 里希望"关掉就走"的用户）。
+    #[serde(default = "default_close_behavior")]
+    pub close_behavior: CloseBehavior,
+}
+
+/// 关窗行为。序列化用稳定的短字符串，方便用户手改 TOML。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseBehavior {
+    /// 缩到系统托盘，加速在后台继续跑（默认）。
+    #[default]
+    Tray,
+    /// 直接退出程序。
+    Exit,
+}
+
+impl CloseBehavior {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tray => "缩到托盘（后台继续加速）",
+            Self::Exit => "直接退出",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +145,10 @@ fn default_server_common_name() -> String {
     default_app_config().server_common_name
 }
 
+fn default_close_behavior() -> CloseBehavior {
+    default_app_config().close_behavior
+}
+
 fn default_app_config() -> AppConfig {
     toml::from_str(DEFAULT_APP_CONFIG)
         .expect("assets/defaults/linuxdo-accelerator.toml must be valid TOML")
@@ -176,6 +206,19 @@ impl AppConfig {
         let marker_path = version_marker_path(path);
         if path.exists() && marker_matches_current_version(&marker_path) {
             return Ok(false);
+        }
+
+        // 首次运行时配置文件还不存在（全新安装，或用户清空了配置目录）。
+        // 这里不能备份不存在的文件：`fs::copy` 会返回 `os error 2`，错误沿 `?`
+        // 一路传到 main；Windows 下 exe 是 windows_subsystem="windows"，stderr
+        // 不可见，表现成"双击 exe 没反应"（上游 #18 / #20 / #26）。
+        // 交给下面的 `fs::write` 直接生成默认配置即可。
+        if !path.exists() {
+            fs::write(path, DEFAULT_APP_CONFIG)
+                .with_context(|| format!("failed to write config {}", path.display()))?;
+            write_version_marker(&marker_path)?;
+            cleanup_legacy_network_profile(path)?;
+            return Ok(true);
         }
 
         let backup_path = backup_config_path(path);
@@ -266,6 +309,7 @@ impl AppConfig {
             ca_common_name: legacy.ca_common_name,
             server_common_name: legacy.server_common_name,
             autostart: false,
+            close_behavior: default_close_behavior(),
         };
 
         let serialized =
@@ -526,6 +570,90 @@ server_common_name = "linux.do"
 
         let marker = std::fs::read_to_string(version_marker_path(&config_path)).unwrap();
         assert_eq!(marker, CURRENT_CONFIG_VERSION);
+        assert!(!backup_config_path(&config_path).exists());
+
+        cleanup_test_dir(&root);
+    }
+
+    /// 回归：上游 #18 / #20 / #26。
+    ///
+    /// 全新安装时配置文件尚不存在，`migrate_config_if_needed` 曾经无条件
+    /// `fs::copy(path, backup)`，源文件缺失直接返回 `os error 2`，错误穿透到
+    /// main 后进程静默退出——Windows 下表现为"双击 exe 没反应"。
+    #[test]
+    fn migrate_config_succeeds_on_fresh_install_without_config_file() {
+        let root = create_test_dir("migrate-fresh-install");
+        let config_path = root.join("linuxdo-accelerator.toml");
+        assert!(!config_path.exists());
+
+        let migrated = AppConfig::migrate_config_if_needed(&config_path)
+            .expect("fresh-install migration must not fail when the config file is absent");
+
+        assert!(migrated);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            DEFAULT_APP_CONFIG
+        );
+        assert_eq!(
+            std::fs::read_to_string(version_marker_path(&config_path)).unwrap(),
+            CURRENT_CONFIG_VERSION
+        );
+        // 没有源文件就不该产生备份文件。
+        assert!(!backup_config_path(&config_path).exists());
+
+        cleanup_test_dir(&root);
+    }
+
+    /// 首次运行初始化流程（service::init_config 的等价调用链）必须能在空目录下跑通。
+    #[test]
+    fn init_flow_succeeds_on_empty_config_dir() {
+        let root = create_test_dir("init-empty-dir");
+        let config_path = root.join("linuxdo-accelerator.toml");
+
+        AppConfig::migrate_config_if_needed(&config_path).unwrap();
+        let config = AppConfig::load_or_create(&config_path).unwrap();
+
+        assert_eq!(config.listen_host, "127.211.73.84");
+        assert_eq!(config.hosts_ip, "127.211.73.84");
+        assert!(!backup_config_path(&config_path).exists());
+
+        cleanup_test_dir(&root);
+    }
+
+    /// 已有配置但版本标记缺失时仍然要备份旧文件再升级，不能把备份逻辑一起丢掉。
+    #[test]
+    fn migrate_config_still_backs_up_existing_outdated_config() {
+        let root = create_test_dir("migrate-existing-outdated");
+        let config_path = root.join("linuxdo-accelerator.toml");
+        let legacy = "listen_host = \"127.0.0.1\"\n";
+        std::fs::write(&config_path, legacy).unwrap();
+
+        let migrated = AppConfig::migrate_config_if_needed(&config_path).unwrap();
+
+        assert!(migrated);
+        assert_eq!(
+            std::fs::read_to_string(backup_config_path(&config_path)).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            DEFAULT_APP_CONFIG
+        );
+
+        cleanup_test_dir(&root);
+    }
+
+    /// 版本标记已是最新时不应重复迁移（保持幂等）。
+    #[test]
+    fn migrate_config_is_noop_when_already_current() {
+        let root = create_test_dir("migrate-noop");
+        let config_path = root.join("linuxdo-accelerator.toml");
+        std::fs::write(&config_path, DEFAULT_APP_CONFIG).unwrap();
+        write_current_version_marker(&config_path);
+
+        let migrated = AppConfig::migrate_config_if_needed(&config_path).unwrap();
+
+        assert!(!migrated);
         assert!(!backup_config_path(&config_path).exists());
 
         cleanup_test_dir(&root);

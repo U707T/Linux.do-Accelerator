@@ -1054,23 +1054,34 @@ fn log_error(paths: &AppPaths, action: &str, message: &str) {
     let _ = runtime_log::append(paths, "ERROR", action, message);
 }
 
+/// 把顶层错误写入 `operations.log`，供二进制入口在退出前调用。
+///
+/// Windows 下 GUI 子系统与提权子进程的 stderr 都不可见，用户只能看到
+/// "elevated command exited with code 1" 或干脆没有反应（上游 #1 / #9 / #10 / #14）。
+/// 把失败原因落盘，GUI 的"最近日志"和用户回传的 operations.log 才能定位问题。
+pub fn log_fatal_error(config_override: Option<PathBuf>, message: &str) {
+    if let Ok(paths) = resolve_paths(config_override) {
+        let _ = runtime_log::append(&paths, "ERROR", "startup", message);
+    }
+}
+
 fn current_cli_binary() -> Result<PathBuf> {
-    if let Ok(path) = std::env::current_exe() {
-        let sibling = path.with_file_name(cli_binary_name());
-        if sibling.exists() {
-            return Ok(sibling);
-        }
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name == cli_binary_name())
-            .unwrap_or(false)
-        {
-            return Ok(path);
-        }
+    // 本项目只有一个统一可执行文件：GUI 与 CLI 是同一个二进制，靠子命令区分。
+    // 因此当前 exe 本身就是 CLI 二进制，不要求它叫 `linuxdo-accelerator`。
+    //
+    // 早先的实现要求文件名必须是 `linuxdo-accelerator(.exe)`，导致以 hash 命名的
+    // 便携包（如 `linuxdo-accelerator-<hash>-windows-x64.exe`）在启动 daemon 前
+    // 必然报 "failed to locate CLI binary"（上游 #21）。同名 sibling 仍然优先，
+    // 兼容"安装目录里放了正式命名的二进制"的布局。
+    let current = std::env::current_exe()
+        .context("failed to determine the current executable path for the CLI binary")?;
+
+    let sibling = current.with_file_name(cli_binary_name());
+    if sibling.exists() {
+        return Ok(sibling);
     }
 
-    bail!("failed to locate CLI binary")
+    Ok(current)
 }
 
 fn cli_binary_name() -> &'static str {
